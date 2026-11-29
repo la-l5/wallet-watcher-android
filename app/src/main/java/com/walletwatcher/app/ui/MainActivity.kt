@@ -46,6 +46,7 @@ import com.walletwatcher.app.core.BillImportException
 import com.walletwatcher.app.core.BillImportReport
 import com.walletwatcher.app.core.BillPasswordRequiredException
 import com.walletwatcher.app.core.BillWrongPasswordException
+import com.walletwatcher.app.core.EditTransactionResult
 import com.walletwatcher.app.core.LedgerCsvExporter
 import com.walletwatcher.app.core.MoneyMath
 import com.walletwatcher.app.core.OfficialBillImporter
