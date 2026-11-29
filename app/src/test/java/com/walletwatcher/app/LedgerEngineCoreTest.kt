@@ -1966,6 +1966,11 @@ class LedgerEngineCoreTest {
         assertEquals("中国移动", AiClient.extractMerchant("向中国移动话费充值100.00元"))
         assertEquals("海底捞", AiClient.extractMerchant("向海底捞AA 垫付 200 元"))
         assertEquals("张记面馆", AiClient.extractMerchant("付款给张记面馆"))
+        assertEquals("小巷私房菜(南山店)", AiClient.extractMerchant("微信支付凭证：向小巷私房菜(南山店)付款36.00元"))
+        assertEquals("小巷私房菜（福田店）", AiClient.extractMerchant("微信支付凭证：向小巷私房菜（福田店）付款30.00元"))
+        assertEquals("汉堡工厂", AiClient.extractMerchant("微信支付凭证：向汉堡工厂实付18.00元（满20元减2元，叠加2元红包）"))
+        assertEquals("星巴克", AiClient.extractMerchant("商户：星巴克（满20元减2元）"))
+        assertEquals("肯德基(海岸城店)", AiClient.extractMerchant("商户：肯德基(海岸城店)，实付32.00元"))
     }
 
     @Test

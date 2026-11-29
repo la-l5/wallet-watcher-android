@@ -69,10 +69,13 @@ object AiClient {
         "肯德基", "麦当劳", "余额宝", "零钱通", "花呗", "美团月付", "抖音月付"
     )
 
+    private const val NON_BRANCH_PAREN_GUARD = """(?:\d+(?:\.\d+)?元|余额|满\d|立减|优惠|实付|扣款|退款|尾号)"""
+    private const val BRANCH_PAREN_OPT = """(?:(?:\((?![^)\n]*$NON_BRANCH_PAREN_GUARD)[^\s，。,;；()（）¥￥\n]{1,18}\))|(?:（(?![^）\n]*$NON_BRANCH_PAREN_GUARD)[^\s，。,;；()（）¥￥\n]{1,18}）))?"""
+
     private val merchantPatterns = listOf(
-        Regex("""(?:商户|收款方|交易对方|对方|收款商户)[：:\s]*([^\s，。,;；()（）¥￥0-9]{2,20})"""),
-        Regex("""付款给([^\s，。,;；()（）¥￥0-9]{2,16}?)(?:付款|转账|支付|消费|第三方存管|转出|转入|扣款|充值|垫付|$)"""),
-        Regex("""向(?!(?:你|您)(?:付款|转账|支付|消费|转出|转入|扣款|发来|推荐|分享|发送))([^\s，。,;；()（）¥￥0-9]{2,16}?)(?:付款|转账|支付|消费|第三方存管|转出|转入|扣款|话费充值|充值|AA|垫付)"""),
+        Regex("""(?:商户|收款方|交易对方|对方|收款商户)[：:\s]*([^\s，。,;；()（）¥￥0-9]{2,20}$BRANCH_PAREN_OPT)"""),
+        Regex("""付款给([^\s，。,;；()（）¥￥0-9]{2,16}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|消费|第三方存管|转出|转入|扣款|充值|垫付|$)"""),
+        Regex("""向(?!(?:你|您)(?:付款|转账|支付|实付|消费|转出|转入|扣款|发来|推荐|分享|发送))([^\s，。,;；()（）¥￥0-9]{2,16}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|实付|消费|第三方存管|转出|转入|扣款|话费充值|充值|AA|垫付)"""),
         Regex("""消费[，,\s]*([^\s，。,;；¥￥0-9]{2,16})"""),
         Regex("""来自([^\s，。,;；]{2,16})的"""),
         Regex("""([^\s，。,;；]{2,14}?)(?:自动扣款|免密扣款|先用后付|扣款)""")
@@ -454,7 +457,7 @@ object AiClient {
     internal fun extractMerchant(text: String): String {
         for (pat in merchantPatterns) {
             val m = pat.find(text) ?: continue
-            var candidate = m.groupValues[1].trim('：', ':', '(', ')', '（', '）', '[', ']', '【', '】')
+            var candidate = cleanExtractedMerchantCandidate(m.groupValues[1])
             candidate = acquirerPrefixRegex.replace(candidate, "").trim()
             candidate = trailingVerbRegex.replace(candidate, "").trim()
             if (candidate.length >= 2 && candidate !in GENERIC_GATEWAY_MERCHANTS) {
@@ -465,6 +468,39 @@ object AiClient {
             if (text.contains(kw)) return kw
         }
         return "未知商户"
+    }
+
+    private fun cleanExtractedMerchantCandidate(raw: String): String {
+        var s = raw.trim().trim('：', ':')
+        val wrappers = listOf('(' to ')', '（' to '）', '[' to ']', '【' to '】')
+        var unwrapped = true
+        while (unwrapped && s.length >= 2) {
+            unwrapped = false
+            for ((open, close) in wrappers) {
+                if (s.first() == open && s.last() == close) {
+                    var depth = 0
+                    var wrapsWhole = true
+                    for (i in s.indices) {
+                        val ch = s[i]
+                        if (ch == open) depth++ else if (ch == close) depth--
+                        if (depth == 0 && i < s.lastIndex) {
+                            wrapsWhole = false
+                            break
+                        }
+                    }
+                    if (wrapsWhole && depth == 0) {
+                        s = s.substring(1, s.length - 1).trim().trim('：', ':')
+                        unwrapped = true
+                        break
+                    }
+                }
+            }
+        }
+        for ((open, close) in wrappers) {
+            if (!s.contains(close)) s = s.trimStart(open)
+            if (!s.contains(open)) s = s.trimEnd(close)
+        }
+        return s.trim()
     }
 
     private fun extractItemSummary(text: String, merchant: String, direction: TxDirection): String {

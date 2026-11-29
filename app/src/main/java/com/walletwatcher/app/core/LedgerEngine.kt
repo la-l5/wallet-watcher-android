@@ -960,7 +960,7 @@ class LedgerEngine(
         val normKey = AiClient.normalizeMerchantKey(merchant)
         if (normKey.length < 2) return null
 
-        val saved = store.runInTransaction {
+        val (saved, _) = store.runInTransaction {
             upsertMerchantRuleLocked(normKey, category, direction.name, nowProvider())
         }
         store.addLog("USER_RULE", "已更新商户分类规则：作用域=${direction.name} -> 分类=$category")
@@ -973,9 +973,12 @@ class LedgerEngine(
         category: String,
         scope: String,
         nowMs: Long
-    ): UserMerchantRule {
+    ): Pair<UserMerchantRule, Boolean> {
         val existing = store.listUserRules().filter {
             it.normalizedMerchant == normKey && it.sourceScope.equals(scope, ignoreCase = true)
+        }
+        if (existing.size == 1 && existing.first().category == category) {
+            return existing.first() to false
         }
         val keepId = existing.firstOrNull()?.id ?: UUID.randomUUID().toString()
         for (dup in existing.drop(1)) {
@@ -990,7 +993,7 @@ class LedgerEngine(
             createdAtMs = nowMs
         )
         store.saveUserRule(rule)
-        return rule
+        return rule to true
     }
 
     /**
@@ -1067,6 +1070,7 @@ class LedgerEngine(
 
             val now = nowProvider()
             var savedRule: UserMerchantRule? = null
+            var savedRuleModified = false
             var priorRulesForUndo: List<UserMerchantRule> = emptyList()
             if (saveMerchantRule &&
                 (finalDirection == TxDirection.EXPENSE || finalDirection == TxDirection.INCOME) &&
@@ -1078,8 +1082,12 @@ class LedgerEngine(
                     priorRulesForUndo = store.listUserRules().filter {
                         it.normalizedMerchant == normKey && it.sourceScope.equals(finalDirection.name, ignoreCase = true)
                     }
-                    savedRule = upsertMerchantRuleLocked(normKey, finalCategory, finalDirection.name, now)
-                    savedRuleLogMeta = finalDirection.name to finalCategory
+                    val (rule, modified) = upsertMerchantRuleLocked(normKey, finalCategory, finalDirection.name, now)
+                    savedRule = rule
+                    savedRuleModified = modified
+                    if (modified) {
+                        savedRuleLogMeta = finalDirection.name to finalCategory
+                    }
                 }
             }
 
@@ -1105,7 +1113,7 @@ class LedgerEngine(
             )
             val inverseObj = JSONObject().apply {
                 put("transactions", JSONArray().put(BackupCodec.txToJson(old)))
-                if (savedRule != null) {
+                if (savedRule != null && savedRuleModified) {
                     put("ruleUndo", JSONObject().apply {
                         put("expectedRuleId", savedRule.id)
                         put("expectedRuleVersion", savedRule.ruleVersion)
