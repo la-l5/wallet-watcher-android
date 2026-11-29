@@ -36,6 +36,12 @@ object AmountCandidateExtractor {
     // Matches standalone quote suffix "起" (e.g. "19.9元起", "19.9元起/月"), avoiding financial words like "起息"/"起算"
     private val STANDALONE_QI_SUFFIX_REGEX = Regex("""^起(?=$|[\s，。,;；)）!！?？/])""")
 
+    // Promo coupon/full-reduction threshold patterns (e.g. "满20元减2元", "叠加14元红包")
+    private val FULL_REDUCTION_THRESHOLD_REGEX = Regex("""满\s*$""")
+    private val FULL_REDUCTION_AFTER_REGEX = Regex("""^减\s*\d""")
+    private val FULL_REDUCTION_DEDUCT_REGEX = Regex("""满\s*\d+(?:\.\d{1,2})?\s*元?\s*减\s*$""")
+    private val PROMO_RED_PACKET_AFTER_REGEX = Regex("""^(?:外卖|美团|消费|抵扣|满减|无门槛|膨胀|通用|购物|团购|打车|店铺|平台|专属|新人)?红包""")
+
     // Unpaid / upcoming-charge phrases that mark a clause as NOT yet charged
     private val PENDING_OR_UPCOMING_KEYWORDS = listOf(
         "待付款", "待支付", "未付款", "未支付", "等待付款", "等待支付",
@@ -267,8 +273,16 @@ object AmountCandidateExtractor {
             return Triple(AmountRole.BALANCE, false, null)
         }
 
-        // 6. Discount / coupon deduction
-        if (listOf("优惠", "满减", "立减", "抵扣", "减免", "省", "折扣").any { trimmedBefore.contains(it) }) {
+        // 6. Discount / coupon / promo red-packet deduction (including "满20元减2元" and "叠加14元红包")
+        val trimmedAfterForDiscount = afterClause.trimStart()
+        val isPromoFullReductionOrStackCoupon = (FULL_REDUCTION_THRESHOLD_REGEX.containsMatchIn(trimmedBefore) &&
+            FULL_REDUCTION_AFTER_REGEX.containsMatchIn(trimmedAfterForDiscount)) ||
+            FULL_REDUCTION_DEDUCT_REGEX.containsMatchIn(trimmedBefore) ||
+            (listOf("叠加", "立享", "送你", "送您", "可领", "领取", "膨胀").any { trimmedBefore.contains(it) } &&
+                PROMO_RED_PACKET_AFTER_REGEX.containsMatchIn(trimmedAfterForDiscount))
+        if (listOf("优惠", "满减", "立减", "抵扣", "减免", "省", "折扣").any { trimmedBefore.contains(it) } ||
+            isPromoFullReductionOrStackCoupon
+        ) {
             return Triple(AmountRole.DISCOUNT, false, null)
         }
 

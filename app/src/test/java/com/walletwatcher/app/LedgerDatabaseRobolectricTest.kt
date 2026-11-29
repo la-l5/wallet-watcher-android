@@ -450,4 +450,179 @@ class LedgerDatabaseRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun sqliteOfficialBillReconciliationUserMergeAndBackupPreserveLinksAndPrivacy() {
+        val srcDb = LedgerDatabase(context, freshDbName("bill_src"))
+        val dstDb = LedgerDatabase(context, freshDbName("bill_dst"))
+        try {
+            val engine = LedgerEngine(srcDb)
+            val zone = java.time.ZoneId.of("Asia/Shanghai")
+            val tCoffee = ScreenBillParser.parseDateTimeMs("2026-11-28 09:15:05", zone)!!
+
+            // 1. Notification captured unknown merchant first (no platform order ID)
+            engine.ingestNotification(
+                RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：已支付¥19.90", tCoffee, notificationId = "sql-wx-1")
+            )
+            engine.flushExpired(true)
+            val initial = srcDb.listTransactions().single()
+            assertEquals("未知商户", initial.merchant)
+
+            // 2. Import password-protected WeChat .zip containing .xlsx into real SQLite WAL
+            val encryptedZip = OfficialBillImporterAndCsvTest.buildEncryptedZip(
+                entryName = "微信支付账单.xlsx",
+                entryBytes = OfficialBillImporterAndCsvTest.buildWeChatSampleXlsx(),
+                password = "839201".toCharArray(),
+                method = net.lingala.zip4j.model.enums.EncryptionMethod.ZIP_STANDARD
+            )
+            val report1 = engine.importOfficialBillBytes(encryptedZip, password = "839201".toCharArray(), zoneId = zone)
+            assertEquals(0, report1.backfilledCount)
+            assertEquals(5, report1.insertedCount)
+            assertEquals(1, report1.needsReviewCount)
+
+            val pendingBill = srcDb.listTransactions().first { it.amountMinor == 1990L && it.id != initial.id }
+            assertEquals(TxStatus.NEEDS_REVIEW, pendingBill.status)
+            assertEquals(initial.id, pendingBill.relatedTxId)
+
+            // 3. Explicit user merge moves official bill source onto initial tx WITHOUT ON DELETE CASCADE wipe
+            val (merged, _) = engine.mergeOfficialBillIntoTransaction(
+                billTxId = pendingBill.id,
+                targetTxId = initial.id,
+                expectedBillRevision = pendingBill.revision,
+                expectedTargetRevision = initial.revision
+            )!!
+            assertEquals("瑞幸咖啡", merged.merchant)
+            assertEquals("餐饮", merged.category)
+            assertEquals(2, srcDb.listSourcesForTransaction(merged.id).size)
+            assertEquals(TxStatus.REVERTED, srcDb.getTransaction(pendingBill.id)!!.status)
+
+            // 4. Second import into real SQLite is 100% idempotent
+            val report2 = engine.importOfficialBillBytes(encryptedZip, password = "839201".toCharArray(), zoneId = zone)
+            assertEquals(0, report2.insertedCount)
+            assertEquals(5, report2.skippedDuplicateCount)
+
+            // 5. Persist a UserMerchantRule via editTransaction and verify schemaVersion=3 backup/restore preserves everything
+            val editRes = engine.editTransaction(
+                txId = merged.id,
+                expectedRevision = merged.revision,
+                newCategory = "娱乐订阅",
+                saveMerchantRule = true
+            ) as EditTransactionResult.Updated
+            assertEquals("娱乐订阅", editRes.transaction.category)
+            assertEquals(2, srcDb.listSourcesForTransaction(merged.id).size)
+
+            val backupBytes = BackupManager(engine).exportEncryptedBackup("pwd5678".toCharArray(), iterations = 10_000)
+            val dstEngine = LedgerEngine(dstDb)
+            val restoreReport = BackupManager(dstEngine).restoreEncryptedBackup(backupBytes, "pwd5678".toCharArray())
+            assertEquals(6, restoreReport.transactionCount) // 5 active + 1 REVERTED audit record
+            assertEquals(1, dstDb.listUserRules().size)
+            assertEquals("娱乐订阅", dstDb.listUserRules().single().category)
+
+            // 6. Subsequent notification on restored DB inherits the persisted UserMerchantRule!
+            dstEngine.ingestNotification(
+                RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：向瑞幸咖啡(机场店)付款22.00元", tCoffee + 3600_000L, notificationId = "sql-wx-2")
+            )
+            dstEngine.flushExpired(true)
+            val newTx = dstDb.listTransactions().first { it.amountMinor == 2200L }
+            assertEquals("娱乐订阅", newTx.category)
+
+            // 7. Privacy sentinel audit: user typing personal name + phone number in editTransaction (with & without saveMerchantRule),
+            //    saveMerchantCategoryRule, AND mergeOfficialBillIntoTransaction MUST NEVER leak into SQLite audit_logs!
+            val sentinelName = "张伟私聊收款"
+            val sentinelPhone = "13812345678"
+            val piiEdit1 = engine.editTransaction(
+                txId = editRes.transaction.id,
+                expectedRevision = editRes.transaction.revision,
+                newMerchant = "$sentinelName $sentinelPhone",
+                saveMerchantRule = false
+            ) as EditTransactionResult.Updated
+            val piiEdit2 = engine.editTransaction(
+                txId = piiEdit1.transaction.id,
+                expectedRevision = piiEdit1.transaction.revision,
+                newMerchant = "$sentinelName $sentinelPhone",
+                newCategory = "人情转账",
+                saveMerchantRule = true
+            ) as EditTransactionResult.Updated
+            assertNotNull(engine.saveMerchantCategoryRule("$sentinelName $sentinelPhone", "日用", TxDirection.EXPENSE))
+            assertEquals("人情转账", piiEdit2.transaction.category)
+
+            // Also verify BILL_MERGE with a sentinel merchant leaks ZERO PII into SQLite audit_logs
+            val tMergePii = ScreenBillParser.parseDateTimeMs("2026-11-28 18:30:02", zone)!!
+            engine.ingestNotification(
+                RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：已支付¥66.00", tMergePii, notificationId = "sql-wx-pii-merge")
+            )
+            engine.flushExpired(true)
+            val unknown66 = srcDb.listTransactions().first { it.amountMinor == 6600L }
+            val piiMergeCsv = (
+                "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\n" +
+                    "2026-11-28 18:30:00,商户消费,$sentinelName,转交费用,支出,¥66.00,零钱,支付成功,42000024112800006600,M66,/\n"
+                ).toByteArray(Charsets.UTF_8)
+            val mergeImportRep = engine.importOfficialBillBytes(piiMergeCsv, zoneId = zone)
+            assertEquals(1, mergeImportRep.needsReviewCount)
+            val pending66 = srcDb.listTransactions().first { it.amountMinor == 6600L && it.id != unknown66.id }
+            assertNotNull(
+                engine.mergeOfficialBillIntoTransaction(
+                    billTxId = pending66.id,
+                    targetTxId = unknown66.id,
+                    expectedBillRevision = pending66.revision,
+                    expectedTargetRevision = unknown66.revision
+                )
+            )
+
+            val allSqlLogs = srcDb.listLogs(limit = 500)
+            assertTrue(allSqlLogs.isNotEmpty())
+            for (log in allSqlLogs) {
+                assertFalse("Audit log message leaked personal name: ${log.message}", log.message.contains(sentinelName))
+                assertFalse("Audit log message leaked phone sentinel: ${log.message}", log.message.contains(sentinelPhone))
+                assertFalse("Audit log sample leaked personal name: ${log.sanitizedSample}", log.sanitizedSample.contains(sentinelName))
+                assertFalse("Audit log sample leaked phone sentinel: ${log.sanitizedSample}", log.sanitizedSample.contains(sentinelPhone))
+            }
+
+            // 8. Symmetric cross-channel strong externalId idempotency on real Android SQLite + Android XML DTD rejection
+            val tAli = ScreenBillParser.parseDateTimeMs("2026-11-28 12:10:00", zone)!!
+            val aliScreen = ScreenBillParser.parse(
+                packageName = ScreenBillParser.PKG_ALIPAY,
+                className = "BillDetailActivity",
+                rawTexts = listOf(
+                    "支付成功", "星巴克", "¥32.50",
+                    "付款方式", "花呗",
+                    "创建时间", "2026-11-28 12:10:00",
+                    "订单号", "202611282200140000000099"
+                ),
+                observedAtMs = tAli + 500L,
+                zoneId = zone
+            )!!
+            val aliCsv = (
+                "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注\n" +
+                    "2026-11-28 12:10:00,餐饮美食,星巴克,a@b.com,美式咖啡,支出,32.50,花呗,交易成功,202611282200140000000099,M99,/\n"
+                ).toByteArray(Charsets.UTF_8)
+            val repBillFirst = dstEngine.importOfficialBillBytes(aliCsv, zoneId = zone)
+            assertEquals(1, repBillFirst.insertedCount)
+            assertEquals(ScreenIngestOutcome.ALREADY_EXISTS, dstEngine.ingestScreenCapture(aliScreen))
+            val aliTxs = dstDb.listTransactions().filter { it.merchant == "星巴克" && it.amountMinor == 3250L }
+            assertEquals(1, aliTxs.size)
+            assertEquals(1, dstDb.listSourcesForTransaction(aliTxs.single().id).size)
+
+            // Verify Android runtime rejects internal DTD inside .xlsx deterministically via full parseBytes
+            val dtdXlsx = java.io.ByteArrayOutputStream().apply {
+                java.util.zip.ZipOutputStream(this).use { zos ->
+                    fun put(name: String, content: String) {
+                        zos.putNextEntry(java.util.zip.ZipEntry(name))
+                        zos.write(content.toByteArray(Charsets.UTF_8))
+                        zos.closeEntry()
+                    }
+                    put("[Content_Types].xml", """<?xml version="1.0"?><Types/>""")
+                    put("xl/workbook.xml", """<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>""")
+                    put("xl/_rels/workbook.xml.rels", """<?xml version="1.0"?><Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>""")
+                    put("xl/worksheets/sheet1.xml", """<?xml version="1.0"?><!DOCTYPE a [<!ENTITY b "boom">]><worksheet><sheetData/></worksheet>""")
+                }
+            }.toByteArray()
+            assertThrows(BillImportException::class.java) {
+                OfficialBillImporter.parseBytes(dtdXlsx, zoneId = zone)
+            }
+        } finally {
+            srcDb.close()
+            dstDb.close()
+        }
+    }
 }

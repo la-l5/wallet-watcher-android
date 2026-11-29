@@ -91,6 +91,7 @@ class TransactionAdapter(
         val reasonPrefix = when {
             isIgnoredTab -> "拦截原因："
             tx.aiModeUsed == "local" -> "本地判定："
+            tx.aiModeUsed == "official_bill_import" -> "官方对账："
             else -> "判定(${tx.aiModeUsed})："
         }
         val reasonBody = if (isIgnoredTab) tx.ignoreReason.ifBlank { tx.aiReasoning } else "${tx.itemSummary}（${tx.aiReasoning}）"
@@ -100,10 +101,10 @@ class TransactionAdapter(
         holder.actionRow.visibility = View.VISIBLE
         holder.itemView.setOnClickListener { onManageClick(tx) }
         if (isIgnoredTab) {
-            holder.btnAction.text = "误判？捞回/查看来源"
-            holder.btnAction.setOnClickListener { onRescueClick(tx) }
+            holder.btnAction.text = "详情 / 捞回"
+            holder.btnAction.setOnClickListener { onManageClick(tx) }
         } else {
-            holder.btnAction.text = "来源/纠错"
+            holder.btnAction.text = "详情 / 改分类"
             holder.btnAction.setOnClickListener { onManageClick(tx) }
         }
         holder.btnAction.setOnLongClickListener {

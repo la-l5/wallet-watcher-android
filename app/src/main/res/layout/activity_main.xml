@@ -247,6 +247,53 @@
             android:textSize="12sp" />
     </LinearLayout>
 
+    <!-- 仅在主账本 Tab 显示的筛选与快速对账条 -->
+    <LinearLayout
+        android:id="@+id/ledgerToolbar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="10dp"
+        android:paddingTop="6dp">
+
+        <Button
+            android:id="@+id/btnFilterAll"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginEnd="6dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
+            android:text="全部"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnFilterNeedsReview"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
+            android:text="待核对(0)"
+            android:textSize="11sp" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <Button
+            android:id="@+id/btnQuickImportBill"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:minWidth="0dp"
+            android:paddingHorizontal="10dp"
+            android:text="导入账单对账"
+            android:textSize="11sp" />
+    </LinearLayout>
+
     <!-- 仅在日志 Tab 显示的工具行 -->
     <LinearLayout
         android:id="@+id/logToolbar"
@@ -263,7 +310,7 @@
             android:layout_height="36dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
-            android:text="复制脱敏通知样本"
+            android:text="复制脱敏交易诊断"
             android:textSize="12sp" />
 
         <Button

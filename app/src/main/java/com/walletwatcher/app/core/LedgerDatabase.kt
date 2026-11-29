@@ -27,6 +27,7 @@ interface LedgerStore {
     fun listSourcesForTransaction(txId: String): List<Pair<TransactionSource, TransactionSourceLink>>
     fun listLinksForSource(sourceId: String): List<TransactionSourceLink>
     fun hasActiveSourceExternalId(externalId: String): Boolean
+    fun findActiveTransactionsByExternalId(externalId: String): List<Transaction>
     fun hasActiveSourceFingerprint(shortFingerprint: String): Boolean
     fun findBackfillCandidates(
         amountMinor: Long,
@@ -472,6 +473,26 @@ class LedgerDatabase(
             """.trimIndent(),
             arrayOf(externalId)
         ).use { c -> c.moveToFirst() }
+    }
+
+    override fun findActiveTransactionsByExternalId(externalId: String): List<Transaction> = synchronized(lock) {
+        if (externalId.isBlank()) return@synchronized emptyList()
+        val out = mutableListOf<Transaction>()
+        readableDatabase.rawQuery(
+            """
+            SELECT DISTINCT t.*
+            FROM transaction_sources s
+            INNER JOIN transaction_source_links l ON l.source_id = s.id
+            INNER JOIN transactions t ON t.id = l.transaction_id
+            WHERE s.external_id = ?
+              AND t.status != 'REVERTED'
+            ORDER BY t.occurred_at_ms DESC
+            """.trimIndent(),
+            arrayOf(externalId)
+        ).use { c ->
+            while (c.moveToNext()) out.add(cursorToTx(c))
+        }
+        out
     }
 
     override fun hasActiveSourceFingerprint(shortFingerprint: String): Boolean = synchronized(lock) {

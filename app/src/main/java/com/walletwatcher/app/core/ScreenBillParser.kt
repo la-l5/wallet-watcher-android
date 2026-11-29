@@ -681,7 +681,13 @@ object ScreenBillParser {
             else -> "未知商户"
         }
 
-        val externalId = orderNo?.let { hashOrderId(pkg, it) }
+        val externalId = orderNo?.let {
+            if (direction == "REFUND") {
+                hashRefundOrderId(pkg, it, amount.amountMinor, eventTimeMs)
+            } else {
+                hashOrderId(pkg, it)
+            }
+        }
         val fp = buildFingerprint(pkg, ScreenPageKind.BILL_DETAIL, direction, amount.amountMinor, merchant, eventTimeMs ?: 0L)
 
         return ScreenBillCapture(
@@ -1051,11 +1057,30 @@ object ScreenBillParser {
             .any { text.contains(it) } && text.length <= 24
     }
 
-    private fun hashOrderId(pkg: String, rawOrder: String): String {
+    internal fun hashOrderId(pkg: String, rawOrder: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("$pkg|$rawOrder".toByteArray(Charsets.UTF_8))
         val hex = digest.take(10).joinToString("") { "%02x".format(it) }
         return "scr_$hex"
+    }
+
+    /**
+     * File-independent, channel-symmetric canonical event ID for refund events.
+     * Incorporates (pkg, rawOrder, amountMinor, eventTimeSec) so multiple partial refunds
+     * reusing the same platform orderNo NEVER collide across split files, combined re-imports,
+     * or Accessibility BILL_DETAIL captures.
+     */
+    internal fun hashRefundOrderId(
+        pkg: String,
+        rawOrder: String,
+        amountMinor: Long,
+        eventTimeMs: Long?
+    ): String {
+        val timePart = eventTimeMs?.let { it / 1000L }?.toString() ?: "notime"
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$pkg|refund|$rawOrder|$amountMinor|$timePart".toByteArray(Charsets.UTF_8))
+        val hex = digest.take(10).joinToString("") { "%02x".format(it) }
+        return "scr_ref_$hex"
     }
 
     private fun buildFingerprint(

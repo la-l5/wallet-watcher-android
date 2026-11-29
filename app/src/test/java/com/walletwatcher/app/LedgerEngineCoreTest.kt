@@ -66,6 +66,17 @@ class LedgerEngineCoreTest {
             }
         }
 
+        override fun findActiveTransactionsByExternalId(externalId: String): List<Transaction> = synchronized(storeLock) {
+            if (externalId.isBlank()) return@synchronized emptyList()
+            val matchingSourceIds = sources.values.filter { it.externalId == externalId }.map { it.id }.toSet()
+            if (matchingSourceIds.isEmpty()) return@synchronized emptyList()
+            links.filter { it.sourceId in matchingSourceIds }
+                .mapNotNull { txs[it.transactionId] }
+                .filter { it.status != TxStatus.REVERTED }
+                .distinctBy { it.id }
+                .sortedByDescending { it.occurredAtMs }
+        }
+
         override fun hasActiveSourceFingerprint(shortFingerprint: String): Boolean = synchronized(storeLock) {
             if (shortFingerprint.isBlank()) return@synchronized false
             val matchingSourceIds = sources.values.filter { it.shortFingerprint == shortFingerprint }.map { it.id }.toSet()
@@ -1997,5 +2008,409 @@ class LedgerEngineCoreTest {
         assertEquals(TxStatus.RECORDED, restored.status)
         assertEquals(4500L, engine.getSummary(t0).byCurrency["CNY"]!!.netPersonalExpenseMinor)
         assertEquals(0, engine.getSummary(t0).otherIgnoredCount)
+    }
+
+    // ==================== Beta.5: Consumer Channel Gating, User Rules & Bill Reconciliation ====================
+
+    @Test
+    fun consumerPlatformPromoAndFakeRedPacketNotificationsAreBlockedWhileRealTxStillBooks() {
+        val store = InMemoryLedgerStore()
+        val engine = LedgerEngine(store)
+        val t0 = 1_700_000_000_000L
+
+        val blockedPromos = listOf(
+            // Exact real-device Meituan notifications observed on Honor MagicOS
+            RawNotification("com.sankuai.meituan", "美团", "0090汉堡工厂(广城理四饭堂店)", "0090汉堡工厂(广城理四饭堂店)给你发来一条优惠消息：下单立享满20元减2元限时优惠，还可以叠加14元红包哦！戳>>", t0, notificationId = "mt-real-1"),
+            RawNotification("com.sankuai.meituan", "美团", "江南粥铺(肠粉·茶点·雅宝新城店)", "江南粥铺(肠粉·茶点·雅宝新城店)给你发来一条优惠消息：下单立享满68元减2元限时优惠，还可以叠加9元红包哦！戳>>", t0 + 100L, notificationId = "mt-real-2"),
+            // Consumer-platform "到账" / "收到红包" variants without "给你发来"
+            RawNotification("com.sankuai.meituan", "美团", "美团外卖", "您的9元外卖红包已到账，快去下单吧", t0 + 200L, notificationId = "mt-var-1"),
+            RawNotification("com.sankuai.meituan", "美团", "美团", "恭喜收到14元美团红包，点击查看", t0 + 300L, notificationId = "mt-var-2"),
+            RawNotification("com.xunmeng.pinduoduo", "拼多多", "拼多多", "10元无门槛红包已到账", t0 + 400L, notificationId = "pdd-var-1"),
+            RawNotification("com.taobao.taobao", "淘宝", "淘宝", "恭喜获得8.88元现金券已到账", t0 + 500L, notificationId = "tb-var-1"),
+            RawNotification("com.jingdong.app.mall", "京东", "京东", "您有15元平台红包到账，今日到期", t0 + 600L, notificationId = "jd-var-1"),
+            // Consumer-platform generic marketing verbs ("消费满100元享会员权益", "下单付款立减10元", "支持7天无理由退款")
+            RawNotification("com.sankuai.meituan", "美团", "美团会员", "消费满100元享会员权益", t0 + 620L, notificationId = "mt-mkt-1"),
+            RawNotification("com.taobao.taobao", "淘宝", "淘宝活动", "下单付款立减10元，满99元可用", t0 + 640L, notificationId = "tb-mkt-1"),
+            RawNotification("com.xunmeng.pinduoduo", "拼多多", "拼多多保障", "支持7天无理由退款，满99元包邮", t0 + 660L, notificationId = "pdd-mkt-1"),
+            // Financial-channel marketing coupon red packets & WeChat 6-digit bill zip password (NEVER intercept!)
+            RawNotification("com.eg.android.AlipayGphone", "支付宝", "支付宝", "天天领红包：8.88元消费红包已到账，今日到期", t0 + 700L, notificationId = "ali-promo-1"),
+            RawNotification("com.tencent.mm", "微信", "微信支付", "账单解压密码：839201，请在24小时内使用", t0 + 800L, notificationId = "wx-pwd-1")
+        )
+        for (n in blockedPromos) {
+            engine.ingestNotification(n)
+        }
+        engine.flushExpired(true)
+        assertEquals(0, store.listTransactions().size)
+        assertEquals(0L, engine.getSummary(t0).byCurrency["CNY"]!!.totalIncomeMinor)
+
+        // Control cases: genuine Meituan debit, genuine Taobao refund, genuine payment mentioning 满20元减2元, and genuine WeChat income still book!
+        engine.ingestNotification(
+            RawNotification("com.sankuai.meituan", "美团", "美团月付", "美团月付已扣款28.50元，商户：麦当劳", t0 + 2_000L, notificationId = "mt-real-pay")
+        )
+        engine.ingestNotification(
+            RawNotification("com.taobao.taobao", "淘宝", "退款通知", "淘宝订单退款成功，已原路退回12.00元，商户：优衣库", t0 + 2_500L, notificationId = "tb-real-ref")
+        )
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：向汉堡工厂实付18.00元（满20元减2元，叠加2元红包）", t0 + 3_000L, notificationId = "wx-real-pay")
+        )
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：收款50.00元，付款方：王凯", t0 + 4_000L, notificationId = "wx-real-in")
+        )
+        engine.flushExpired(true)
+
+        val summary = engine.getSummary(t0)
+        assertEquals(4, summary.recordedCount)
+        assertEquals(4650L, summary.byCurrency["CNY"]!!.grossExpenseMinor)
+        assertEquals(1200L, summary.byCurrency["CNY"]!!.totalRefundMinor)
+        assertEquals(3450L, summary.byCurrency["CNY"]!!.netPersonalExpenseMinor)
+        assertEquals(5000L, summary.byCurrency["CNY"]!!.totalIncomeMinor)
+    }
+
+    @Test
+    fun editTransactionDistinguishesConflictRuleOnlyAndRollsBackMerchantRuleOnUndo() {
+        val store = InMemoryLedgerStore()
+        val engine = LedgerEngine(store)
+        val t0 = 1_700_000_000_000L
+
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：向小巷私房菜付款42.00元", t0, notificationId = "rule-1")
+        )
+        engine.flushExpired(true)
+        val initial = store.listTransactions().single()
+        assertEquals("小巷私房菜", initial.merchant)
+        assertEquals("日用", initial.category)
+        assertTrue(initial.sanitizedText.contains("小巷私房菜"))
+
+        // 1. Stale revision guard MUST return RevisionConflict and MUST NOT save a merchant rule!
+        val conflictRes = engine.editTransaction(
+            txId = initial.id,
+            expectedRevision = initial.revision + 5,
+            newCategory = "餐饮",
+            saveMerchantRule = true
+        )
+        assertEquals(EditTransactionResult.RevisionConflict, conflictRes)
+        assertTrue("RevisionConflict must never persist UserMerchantRule", store.listUserRules().isEmpty())
+
+        // 2. 1-tap category edit + persist UserMerchantRule -> Updated(ruleSaved = true)
+        val editRes = engine.editTransaction(
+            txId = initial.id,
+            expectedRevision = initial.revision,
+            newCategory = "餐饮",
+            newItemSummary = "工作午餐",
+            confirmReviewed = true,
+            saveMerchantRule = true
+        ) as EditTransactionResult.Updated
+        assertTrue(editRes.ruleSaved)
+        assertEquals("餐饮", editRes.transaction.category)
+        assertEquals("工作午餐", editRes.transaction.itemSummary)
+        assertEquals(1, store.listUserRules().size)
+        assertEquals("餐饮", store.listUserRules().single().category)
+
+        // 3. Re-saving the exact same fields with saveMerchantRule = true returns RuleOnlySaved (not RevisionConflict!)
+        val ruleOnlyRes = engine.editTransaction(
+            txId = initial.id,
+            expectedRevision = editRes.transaction.revision,
+            newCategory = "餐饮",
+            saveMerchantRule = true
+        )
+        assertTrue(ruleOnlyRes is EditTransactionResult.RuleOnlySaved)
+
+        // 4. No-op edit without saveMerchantRule returns NoChange
+        val noOpRes = engine.editTransaction(
+            txId = initial.id,
+            expectedRevision = editRes.transaction.revision,
+            newCategory = "餐饮",
+            saveMerchantRule = false
+        )
+        assertEquals(EditTransactionResult.NoChange, noOpRes)
+
+        // 5. Future notification from a branch of the same merchant automatically inherits the learned rule!
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：向小巷私房菜(南山店)付款36.00元", t0 + 60_000L, notificationId = "rule-2")
+        )
+        engine.flushExpired(true)
+        val second = store.listTransactions().first { it.id != initial.id }
+        assertEquals("餐饮", second.category)
+
+        // 6. Undoing the edit restores original category, preserves local sanitizedText, AND rolls back the created rule!
+        assertTrue(engine.undoChange(editRes.change.opId))
+        val afterUndo = store.getTransaction(initial.id)!!
+        assertEquals("日用", afterUndo.category)
+        assertTrue("Undo must keep local sanitizedText intact", afterUndo.sanitizedText.contains("小巷私房菜"))
+        assertTrue("Undo of EDIT must roll back the UserMerchantRule created by that edit", store.listUserRules().isEmpty())
+
+        // 7. Subsequent notification after undo falls back to default category (proving rule rollback took effect)
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：向小巷私房菜(福田店)付款30.00元", t0 + 120_000L, notificationId = "rule-3")
+        )
+        engine.flushExpired(true)
+        val third = store.listTransactions().first { it.amountMinor == 3000L }
+        assertEquals("日用", third.category)
+
+        // 8. Overwriting an EXISTING rule and undoing restores the PRIOR rule cleanly when version is unchanged
+        assertNotNull(engine.saveMerchantCategoryRule("小巷私房菜", "购物", TxDirection.EXPENSE))
+        val overwriteRes = engine.editTransaction(
+            txId = afterUndo.id,
+            expectedRevision = afterUndo.revision,
+            newCategory = "餐饮",
+            saveMerchantRule = true
+        ) as EditTransactionResult.Updated
+        assertEquals("餐饮", store.listUserRules().single().category)
+        assertTrue(engine.undoChange(overwriteRes.change.opId))
+        assertEquals("购物", store.listUserRules().single().category)
+
+        // 9. Undoing an OLDER tx A's edit MUST NOT clobber a NEWER rule explicitly saved by tx B!
+        val txALatest = store.getTransaction(initial.id)!!
+        val txAEdit = engine.editTransaction(
+            txId = txALatest.id,
+            expectedRevision = txALatest.revision,
+            newCategory = "餐饮",
+            saveMerchantRule = true
+        ) as EditTransactionResult.Updated
+        assertEquals("餐饮", store.listUserRules().single().category)
+
+        // Later tx B explicitly updates the SAME merchant rule to "人情转账" (bumping ruleVersion)
+        val txBEdit = engine.editTransaction(
+            txId = third.id,
+            expectedRevision = third.revision,
+            newMerchant = "小巷私房菜",
+            newCategory = "人情转账",
+            saveMerchantRule = true
+        ) as EditTransactionResult.Updated
+        assertEquals("人情转账", store.listUserRules().single().category)
+        val versionAfterB = store.listUserRules().single().ruleVersion
+
+        // Undoing tx A rolls back tx A's own fields, while preserving tx B's newer rule untouched!
+        assertTrue(engine.undoChange(txAEdit.change.opId))
+        assertEquals("日用", store.getTransaction(txALatest.id)!!.category)
+        assertEquals(1, store.listUserRules().size)
+        assertEquals("人情转账", store.listUserRules().single().category)
+        assertEquals(versionAfterB, store.listUserRules().single().ruleVersion)
+        assertNotNull(txBEdit)
+    }
+
+    @Test
+    fun officialBillNeverSilentlySwallowsConsecutiveSameStoreSpendsAndSupportsExplicitUserMerge() {
+        val store = InMemoryLedgerStore()
+        val engine = LedgerEngine(store)
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+
+        // Part A: Same-store consecutive swipe (08:00 subway ¥3.00 notification + 08:02 partial-window bill with ONLY the 08:02 ride)
+        val t0800 = ScreenBillParser.parseDateTimeMs("2026-11-28 08:00:00", zone)!!
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：向深圳地铁付款3.00元", t0800, notificationId = "wx-subway-1")
+        )
+        engine.flushExpired(true)
+        val firstRide = store.listTransactions().single()
+
+        val partialBillCsv = (
+            "交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注\n" +
+                "2026-11-28 08:02:00,商户消费,深圳地铁,乘车码扣费,支出,¥3.00,零钱,支付成功,42000024112800008002,M8002,/\n"
+            ).toByteArray(Charsets.UTF_8)
+        val subwayReport = engine.importOfficialBillBytes(partialBillCsv, zoneId = zone)
+        assertEquals("Fuzzy weak candidate MUST NOT be silently merged", 0, subwayReport.backfilledCount)
+        assertEquals("Second subway ride MUST be preserved as independent transaction", 1, subwayReport.insertedCount)
+        assertEquals("Suspected duplicate MUST be flagged NEEDS_REVIEW for user confirmation", 1, subwayReport.needsReviewCount)
+
+        val allAfterSubway = store.listTransactions()
+        assertEquals(2, allAfterSubway.size)
+        val secondRide = allAfterSubway.first { it.id != firstRide.id }
+        assertEquals(TxStatus.NEEDS_REVIEW, secondRide.status)
+        assertEquals(firstRide.id, secondRide.relatedTxId)
+        assertEquals(1, store.listSourcesForTransaction(firstRide.id).size)
+        assertEquals(1, store.listSourcesForTransaction(secondRide.id).size)
+
+        // User confirms both rides are independent -> both become RECORDED, total expense ¥6.00!
+        val confirmRes = engine.editTransaction(
+            txId = secondRide.id,
+            expectedRevision = secondRide.revision,
+            confirmReviewed = true
+        ) as EditTransactionResult.Updated
+        assertEquals(TxStatus.RECORDED, confirmRes.transaction.status)
+        assertNull(confirmRes.transaction.relatedTxId)
+        assertEquals(600L, engine.getSummary(t0800).byCurrency["CNY"]!!.netPersonalExpenseMinor)
+
+        // Part B: WeChat notification "未知商户" ¥19.90 + official WeChat .xlsx bill -> flagged NEEDS_REVIEW -> user explicitly merges!
+        val tCoffee = ScreenBillParser.parseDateTimeMs("2026-11-28 09:15:02", zone)!!
+        engine.ingestNotification(
+            RawNotification("com.tencent.mm", "微信", "微信支付", "微信支付凭证：已支付¥19.90", tCoffee, notificationId = "wx-unknown-1")
+        )
+        engine.flushExpired(true)
+        val unknownCoffee = store.listTransactions().first { it.amountMinor == 1990L }
+        assertEquals("未知商户", unknownCoffee.merchant)
+
+        val xlsxBytes = OfficialBillImporterAndCsvTest.buildWeChatSampleXlsx()
+        val report1 = engine.importOfficialBillBytes(xlsxBytes, zoneId = zone)
+        assertEquals("微信", report1.platformName)
+        assertEquals(5, report1.totalRowsParsed)
+        assertEquals(0, report1.backfilledCount)
+        assertEquals(5, report1.insertedCount)
+        assertEquals(1, report1.needsReviewCount) // ¥19.90 flagged NEEDS_REVIEW pointing to unknownCoffee
+        assertEquals(2, report1.skippedNonCompletedCount)
+        assertEquals(1, report1.internalTransferCount)
+
+        // Refund row back-linked to its original ¥38.00 expense (chronological processing)
+        val refundTx = store.listTransactions().first { it.direction == TxDirection.REFUND }
+        val orig38 = store.listTransactions().first { it.direction == TxDirection.EXPENSE && it.amountMinor == 3800L }
+        assertEquals(orig38.id, refundTx.relatedTxId)
+
+        val pendingBillCoffee = store.listTransactions().first {
+            it.amountMinor == 1990L && it.id != unknownCoffee.id
+        }
+        assertEquals(TxStatus.NEEDS_REVIEW, pendingBillCoffee.status)
+        assertEquals(unknownCoffee.id, pendingBillCoffee.relatedTxId)
+
+        // User explicitly clicks "合并回填既有账单" -> upgrades unknownCoffee in-place, reverts duplicate bill row, keeps 2 sources!
+        val (mergedCoffee, mergeChange) = engine.mergeOfficialBillIntoTransaction(
+            billTxId = pendingBillCoffee.id,
+            targetTxId = unknownCoffee.id,
+            expectedBillRevision = pendingBillCoffee.revision,
+            expectedTargetRevision = unknownCoffee.revision
+        )!!
+        assertEquals("瑞幸咖啡", mergedCoffee.merchant)
+        assertEquals("餐饮", mergedCoffee.category)
+        assertEquals("生椰拿铁", mergedCoffee.itemSummary)
+        assertEquals(2, mergedCoffee.mergedNotifications)
+        assertEquals(2, store.listSourcesForTransaction(mergedCoffee.id).size)
+        assertEquals(TxStatus.REVERTED, store.getTransaction(pendingBillCoffee.id)!!.status)
+        assertEquals(0, store.listSourcesForTransaction(pendingBillCoffee.id).size)
+
+        // Re-importing the exact same WeChat .xlsx after user merge is STILL 100% idempotent (bill source now active on mergedCoffee)!
+        val report2 = engine.importOfficialBillBytes(xlsxBytes, zoneId = zone)
+        assertEquals(0, report2.insertedCount)
+        assertEquals(5, report2.skippedDuplicateCount)
+
+        // Undoing the user merge cleanly restores BOTH unknownCoffee ("未知商户", 1 source) and pendingBillCoffee (NEEDS_REVIEW, 1 source)
+        assertTrue(engine.undoChange(mergeChange.opId))
+        assertEquals("未知商户", store.getTransaction(unknownCoffee.id)!!.merchant)
+        assertEquals(1, store.listSourcesForTransaction(unknownCoffee.id).size)
+        assertEquals(TxStatus.NEEDS_REVIEW, store.getTransaction(pendingBillCoffee.id)!!.status)
+        assertEquals(1, store.listSourcesForTransaction(pendingBillCoffee.id).size)
+    }
+
+    @Test
+    fun crossChannelStrongOrderIdIdempotencyIsSymmetricInBothOrders() {
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val tAli = ScreenBillParser.parseDateTimeMs("2026-11-28 12:10:00", zone)!!
+        val aliScreen = ScreenBillParser.parse(
+            packageName = ScreenBillParser.PKG_ALIPAY,
+            className = "BillDetailActivity",
+            rawTexts = listOf(
+                "支付成功", "星巴克", "¥32.50",
+                "付款方式", "花呗",
+                "创建时间", "2026-11-28 12:10:00",
+                "订单号", "202611282200140000000001"
+            ),
+            observedAtMs = tAli + 500L,
+            zoneId = zone
+        )!!
+        val aliCsv = (
+            "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注\n" +
+                "2026-11-28 12:10:00,餐饮美食,星巴克,a@b.com,美式咖啡,支出,32.50,花呗,交易成功,202611282200140000000001,M1,/\n"
+            ).toByteArray(Charsets.UTF_8)
+
+        // Order A: Screen capture first -> Official bill import second
+        val storeA = InMemoryLedgerStore()
+        val engineA = LedgerEngine(storeA)
+        assertEquals(ScreenIngestOutcome.ENQUEUED_NEW, engineA.ingestScreenCapture(aliScreen))
+        engineA.flushExpired(true)
+        val reportA = engineA.importOfficialBillBytes(aliCsv, zoneId = zone)
+        assertEquals(0, reportA.insertedCount)
+        assertEquals(1, reportA.skippedDuplicateCount)
+        assertEquals(1, storeA.listTransactions().size)
+        assertEquals(1, storeA.listAllLinks().size)
+
+        // Order B: Official bill import first -> Screen capture second (must hit exact same strong externalId!)
+        val storeB = InMemoryLedgerStore()
+        val engineB = LedgerEngine(storeB)
+        val reportB = engineB.importOfficialBillBytes(aliCsv, zoneId = zone)
+        assertEquals(1, reportB.insertedCount)
+        assertEquals(0, reportB.skippedDuplicateCount)
+        assertEquals(ScreenIngestOutcome.ALREADY_EXISTS, engineB.ingestScreenCapture(aliScreen))
+        engineB.flushExpired(true)
+        assertEquals(1, storeB.listTransactions().size)
+        assertEquals(1, storeB.listAllLinks().size)
+
+        // Part C: Multiple partial refunds (¥10.00 + next-day ¥20.00 = ¥30.00) reusing the EXACT SAME orderNo
+        //         across split CSV files, combined re-import, AND cross-channel Screen BILL_DETAIL!
+        val sharedOrderNo = "202611282200140000000088"
+        val tExp = ScreenBillParser.parseDateTimeMs("2026-11-28 15:00:00", zone)!!
+        val tRef1 = ScreenBillParser.parseDateTimeMs("2026-11-28 15:20:00", zone)!!
+        val tRef2 = ScreenBillParser.parseDateTimeMs("2026-11-29 10:05:00", zone)!!
+        val header = "交易时间,交易分类,交易对方,对方账号,商品说明,收/支,金额,收/付款方式,交易状态,交易订单号,商家订单号,备注\n"
+        val rowExp = "2026-11-28 15:00:00,餐饮美食,奶茶店,t@b.com,联名礼盒,支出,100.00,花呗,交易成功,$sharedOrderNo,M88,/\n"
+        val rowRef1 = "2026-11-28 15:20:00,退款,奶茶店,t@b.com,退款-联名礼盒,不计收支,10.00,花呗,退款成功,$sharedOrderNo,M88,/\n"
+        val rowRef2 = "2026-11-29 10:05:00,退款,奶茶店,t@b.com,退款-联名礼盒,不计收支,20.00,花呗,退款成功,$sharedOrderNo,M88,/\n"
+
+        val expOnlyCsv = (header + rowExp).toByteArray(Charsets.UTF_8)
+        val ref1OnlyCsv = (header + rowRef1).toByteArray(Charsets.UTF_8)
+        val ref2OnlyCsv = (header + rowRef2).toByteArray(Charsets.UTF_8)
+        val combinedCsv = (header + rowExp + rowRef1 + rowRef2).toByteArray(Charsets.UTF_8)
+
+        val refund1DetailScreen = ScreenBillParser.parse(
+            packageName = ScreenBillParser.PKG_ALIPAY,
+            className = "BillDetailActivity",
+            rawTexts = listOf(
+                "账单详情", "奶茶店", "+10.00",
+                "当前状态", "退款成功",
+                "商品说明", "退款-联名礼盒",
+                "付款方式", "花呗",
+                "退款时间", "2026-11-28 15:20:00",
+                "订单号", sharedOrderNo
+            ),
+            observedAtMs = tRef1 + 500L,
+            zoneId = zone
+        )!!
+        assertEquals("REFUND", refund1DetailScreen.directionHint)
+        assertEquals(
+            ScreenBillParser.hashRefundOrderId(ScreenBillParser.PKG_ALIPAY, sharedOrderNo, 1000L, tRef1),
+            refund1DetailScreen.externalId
+        )
+
+        // Split-file import: Expense (File 1) -> Partial Refund #1 ¥10 (File 2) -> Partial Refund #2 ¥20 (File 3)
+        val storeC = InMemoryLedgerStore()
+        val engineC = LedgerEngine(storeC)
+        assertEquals(1, engineC.importOfficialBillBytes(expOnlyCsv, zoneId = zone).insertedCount)
+        assertEquals(1, engineC.importOfficialBillBytes(ref1OnlyCsv, zoneId = zone).insertedCount)
+        assertEquals(1, engineC.importOfficialBillBytes(ref2OnlyCsv, zoneId = zone).insertedCount)
+        assertEquals(3, storeC.listTransactions().size)
+
+        val expC = storeC.listTransactions().first { it.direction == TxDirection.EXPENSE }
+        val refsC = storeC.listTransactions().filter { it.direction == TxDirection.REFUND }
+        assertEquals(2, refsC.size)
+        assertTrue("Both split-file refunds must link to original expense", refsC.all { it.relatedTxId == expC.id })
+        val sumSplit = engineC.getSummary(tExp).byCurrency["CNY"]!!
+        assertEquals(10000L, sumSplit.grossExpenseMinor)
+        assertEquals("Two split-file partial refunds reusing same orderNo MUST total ¥30.00", 3000L, sumSplit.totalRefundMinor)
+        assertEquals(7000L, sumSplit.netPersonalExpenseMinor)
+
+        // Re-importing the combined file containing Expense + Refund #1 + Refund #2 MUST skip all 3 and keep ¥30.00!
+        val combRep = engineC.importOfficialBillBytes(combinedCsv, zoneId = zone)
+        assertEquals(0, combRep.insertedCount)
+        assertEquals(3, combRep.skippedDuplicateCount)
+        assertEquals(3000L, engineC.getSummary(tExp).byCurrency["CNY"]!!.totalRefundMinor)
+        // Screen refund BILL_DETAIL for Refund #1 hits exact same scr_ref_ ID -> ALREADY_EXISTS!
+        assertEquals(ScreenIngestOutcome.ALREADY_EXISTS, engineC.ingestScreenCapture(refund1DetailScreen))
+
+        // Reverse order: Expense imported first -> Refund #1 via notification + Screen BILL_DETAIL -> File 2 skipped -> File 3 added -> Combined skipped!
+        val storeD = InMemoryLedgerStore()
+        val engineD = LedgerEngine(storeD)
+        assertEquals(1, engineD.importOfficialBillBytes(expOnlyCsv, zoneId = zone).insertedCount)
+        engineD.ingestNotification(
+            RawNotification(ScreenBillParser.PKG_ALIPAY, "支付宝", "退款通知", "支付宝退款成功，已原路退回10.00元，商户：奶茶店", tRef1, notificationId = "ali-ref-1")
+        )
+        engineD.flushExpired(true)
+        assertEquals(ScreenIngestOutcome.BACKFILLED_COMMITTED, engineD.ingestScreenCapture(refund1DetailScreen))
+        val ref1AfterScreen = engineD.importOfficialBillBytes(ref1OnlyCsv, zoneId = zone)
+        assertEquals(0, ref1AfterScreen.insertedCount)
+        assertEquals(1, ref1AfterScreen.skippedDuplicateCount)
+        val ref2Added = engineD.importOfficialBillBytes(ref2OnlyCsv, zoneId = zone)
+        assertEquals(1, ref2Added.insertedCount)
+        val combAfterReverse = engineD.importOfficialBillBytes(combinedCsv, zoneId = zone)
+        assertEquals(0, combAfterReverse.insertedCount)
+        assertEquals(3, combAfterReverse.skippedDuplicateCount)
+        assertEquals(3000L, engineD.getSummary(tExp).byCurrency["CNY"]!!.totalRefundMinor)
+        assertEquals(3, storeD.listTransactions().size)
+        assertTrue(tRef2 > tRef1)
     }
 }

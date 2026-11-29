@@ -371,7 +371,7 @@ object AiClient {
         }
 
         // 5. Income vs Expense
-        val incomeCues = listOf("收款", "收入", "入账", "到账", "工资", "代发", "收到转账", "收到收款", "收到付款", "收到红包", "收到一笔", "红包", "转入", "分红", "股息", "向你付款", "向您付款", "已存入")
+        val incomeCues = listOf("收款", "收入", "入账", "到账", "工资", "代发", "收到转账", "收到收款", "收到付款", "收到红包", "领取红包", "红包入账", "红包存入", "收到一笔", "转入", "分红", "股息", "向你付款", "向您付款", "已存入")
         val expenseCues = listOf("支出", "付款", "消费", "扣款", "已扣", "支取", "划扣", "代扣", "实付", "支付成功", "已支付", "成功支付", "已付", "免密扣款", "自动续费", "转出", "分期购机", "垫付")
         val textWithoutPayer = text.replace("付款方", "").replace("付款人", "").replace("向你付款", "").replace("向您付款", "")
         val strongExpenseCues = listOf("支付成功", "已支付", "成功支付", "扣款", "已扣", "已付", "付款给", "消费", "支取", "实付", "分期购机", "垫付")
@@ -510,6 +510,95 @@ object AiClient {
                 categoryRules.firstOrNull { (_, kws) -> kws.any { haystack.contains(it) } }?.first
                     ?: if (listOf("转账", "红包", "发给").any { haystack.contains(it) }) "人情转账" else "日用"
             }
+        }
+    }
+
+    fun expenseQuickCategories(): List<String> = listOf(
+        "餐饮", "交通", "购物", "娱乐订阅", "居住缴费", "医疗健康", "日用", "人情转账", "手续费"
+    )
+
+    fun incomeQuickCategories(): List<String> = listOf(
+        "工资收入", "投资收益", "人情转账", "副业/其他收入"
+    )
+
+    fun normalizeMerchantKey(merchant: String): String {
+        val cleaned = acquirerPrefixRegex.replace(merchant.trim(), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .lowercase(java.util.Locale.ROOT)
+        return cleaned
+    }
+
+    fun isGenericMerchant(merchant: String): Boolean {
+        val trimmed = merchant.trim()
+        return trimmed.length < 2 ||
+            trimmed == "未知商户" ||
+            trimmed in GENERIC_GATEWAY_MERCHANTS ||
+            trimmed in setOf("微信收款", "支付宝收款", "本人内部账户", "公司报销", "AA分摊返还")
+    }
+
+    fun matchUserMerchantRule(
+        rules: List<UserMerchantRule>,
+        merchant: String,
+        direction: TxDirection
+    ): UserMerchantRule? {
+        if (direction != TxDirection.EXPENSE && direction != TxDirection.INCOME) return null
+        if (isGenericMerchant(merchant)) return null
+        val normMerchant = normalizeMerchantKey(merchant)
+        if (normMerchant.length < 2) return null
+
+        val scopedRules = rules.filter { r ->
+            r.category in ALLOWED_CATEGORIES &&
+                r.normalizedMerchant.length >= 2 &&
+                (r.sourceScope == "*" || r.sourceScope.equals(direction.name, ignoreCase = true))
+        }
+        if (scopedRules.isEmpty()) return null
+
+        // 1. Prefer exact direction-scoped match, then wildcard exact match
+        scopedRules.firstOrNull {
+            it.sourceScope.equals(direction.name, ignoreCase = true) && it.normalizedMerchant == normMerchant
+        }?.let { return it }
+        scopedRules.firstOrNull {
+            it.sourceScope == "*" && it.normalizedMerchant == normMerchant
+        }?.let { return it }
+
+        // 2. Fallback: longest merchant key contained in normalized merchant (e.g. rule "星巴克" -> "星巴克(海岸城店)")
+        return scopedRules
+            .filter { normMerchant.contains(it.normalizedMerchant) }
+            .sortedWith(
+                compareByDescending<UserMerchantRule> { it.sourceScope.equals(direction.name, ignoreCase = true) }
+                    .thenByDescending { it.normalizedMerchant.length }
+                    .thenByDescending { it.createdAtMs }
+            )
+            .firstOrNull()
+    }
+
+    fun mapOfficialAlipayCategory(rawCategory: String, direction: TxDirection): String? {
+        val cat = rawCategory.trim()
+        if (cat.isEmpty() || cat == "/") return null
+        if (direction == TxDirection.REFUND) return "退款冲抵"
+        if (direction == TxDirection.INTERNAL_TRANSFER) return "内部流转"
+        if (direction == TxDirection.REIMBURSEMENT_OFFSET) return "AA/报销冲抵"
+        if (direction == TxDirection.INCOME) {
+            return when {
+                cat.contains("工资") || cat.contains("薪资") -> "工资收入"
+                cat.contains("投资") || cat.contains("理财") || cat.contains("收益") -> "投资收益"
+                cat.contains("转账") || cat.contains("红包") || cat.contains("人情") -> "人情转账"
+                else -> null
+            }
+        }
+        return when {
+            cat.contains("餐饮") || cat.contains("美食") -> "餐饮"
+            cat.contains("交通") || cat.contains("出行") || cat.contains("爱车") || cat.contains("养车") -> "交通"
+            cat.contains("服饰") || cat.contains("数码") || cat.contains("电器") || cat.contains("母婴") ||
+                cat.contains("运动") || cat.contains("购物") || cat.contains("网购") -> "购物"
+            cat.contains("文化") || cat.contains("休闲") || cat.contains("娱乐") || cat.contains("游戏") || cat.contains("电影") -> "娱乐订阅"
+            cat.contains("住房") || cat.contains("物业") || cat.contains("充值缴费") || cat.contains("水电") -> "居住缴费"
+            cat.contains("医疗") || cat.contains("健康") -> "医疗健康"
+            cat.contains("转账") || cat.contains("红包") || cat.contains("人情") || cat.contains("亲友") -> "人情转账"
+            cat.contains("手续费") -> "手续费"
+            cat.contains("日用") || cat.contains("百货") || cat.contains("家居") || cat.contains("酒店") || cat.contains("旅游") -> "日用"
+            else -> null
         }
     }
 }

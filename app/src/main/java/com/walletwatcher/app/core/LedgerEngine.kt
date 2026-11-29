@@ -8,6 +8,19 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.abs
 import kotlin.math.max
 
+sealed class EditTransactionResult {
+    data class Updated(
+        val transaction: Transaction,
+        val change: TransactionChange,
+        val ruleSaved: Boolean
+    ) : EditTransactionResult()
+
+    data class RuleOnlySaved(val transaction: Transaction) : EditTransactionResult()
+    object NoChange : EditTransactionResult()
+    object RevisionConflict : EditTransactionResult()
+    object NotFound : EditTransactionResult()
+}
+
 class LedgerEngine(
     val store: LedgerStore,
     private val isNetworkAvailable: () -> Boolean = { true },
@@ -569,10 +582,13 @@ class LedgerEngine(
                 ?.takeIf { it.length >= 2 }
 
             val genericCategories = setOf("日用", "副业/其他收入", "人情转账")
-            val finalCategory = if (shouldUpgradeMerchant && existing.category in genericCategories) {
-                AiClient.inferCategory("${capture.structuredNoteTag} ${sanitizedLocalItem.orEmpty()} $finalMerchant", finalMerchant, existing.direction)
-            } else {
-                existing.category
+            val userRule = AiClient.matchUserMerchantRule(store.listUserRules(), finalMerchant, existing.direction)
+            val finalCategory = when {
+                userRule != null -> userRule.category
+                shouldUpgradeMerchant && existing.category in genericCategories -> {
+                    AiClient.inferCategory("${capture.structuredNoteTag} ${sanitizedLocalItem.orEmpty()} $finalMerchant", finalMerchant, existing.direction)
+                }
+                else -> existing.category
             }
 
             val finalSummary = if (shouldUpgradeMerchant && existing.itemSummary.startsWith("未知商户")) {
@@ -653,12 +669,20 @@ class LedgerEngine(
 
     private fun ingestSingle(notif: RawNotification) {
         val combined = "${notif.title} ${notif.content}".trim()
-        if (!isFinanceRelated(combined)) {
+        if (!isFinanceRelated(combined, notif.appPackage)) {
             return
         }
 
         val clue = extractClue(notif)
         if (clue.amountMinor == null && !clue.isZeroAuth) {
+            return
+        }
+        // Consumer e-commerce / food-delivery / ride-hailing apps are NOT cash income accounts:
+        // never let promo red packets or vague "到账" notices from these apps book as INCOME.
+        if (notif.sourceType != ScreenBillParser.SOURCE_TYPE_ACCESSIBILITY &&
+            notif.appPackage in NON_FINANCIAL_CONSUMER_PACKAGES &&
+            clue.roughDirection == "IN"
+        ) {
             return
         }
         // Fail-closed guard for non-accessibility notifications:
@@ -925,6 +949,693 @@ class LedgerEngine(
         change
     }
 
+    fun saveMerchantCategoryRule(
+        merchant: String,
+        category: String,
+        direction: TxDirection = TxDirection.EXPENSE
+    ): UserMerchantRule? = synchronized(finalizeLock) {
+        if (direction != TxDirection.EXPENSE && direction != TxDirection.INCOME) return null
+        if (category !in AiClient.ALLOWED_CATEGORIES) return null
+        if (AiClient.isGenericMerchant(merchant)) return null
+        val normKey = AiClient.normalizeMerchantKey(merchant)
+        if (normKey.length < 2) return null
+
+        val saved = store.runInTransaction {
+            upsertMerchantRuleLocked(normKey, category, direction.name, nowProvider())
+        }
+        store.addLog("USER_RULE", "已更新商户分类规则：作用域=${direction.name} -> 分类=$category")
+        notifyChanged()
+        saved
+    }
+
+    private fun upsertMerchantRuleLocked(
+        normKey: String,
+        category: String,
+        scope: String,
+        nowMs: Long
+    ): UserMerchantRule {
+        val existing = store.listUserRules().filter {
+            it.normalizedMerchant == normKey && it.sourceScope.equals(scope, ignoreCase = true)
+        }
+        val keepId = existing.firstOrNull()?.id ?: UUID.randomUUID().toString()
+        for (dup in existing.drop(1)) {
+            store.deleteUserRule(dup.id)
+        }
+        val rule = UserMerchantRule(
+            id = keepId,
+            sourceScope = scope,
+            normalizedMerchant = normKey,
+            category = category,
+            ruleVersion = (existing.firstOrNull()?.ruleVersion ?: 0) + 1,
+            createdAtMs = nowMs
+        )
+        store.saveUserRule(rule)
+        return rule
+    }
+
+    /**
+     * Atomically edits user-facing fields (merchant, category, item summary, direction, review confirmation)
+     * with optimistic revision guard and full undo support (including atomic rollback of any saved UserMerchantRule).
+     * Audit logs record only op type, short transaction ID, and structured result — never raw user-typed merchant text.
+     */
+    fun editTransaction(
+        txId: String,
+        expectedRevision: Int? = null,
+        newMerchant: String? = null,
+        newCategory: String? = null,
+        newItemSummary: String? = null,
+        newDirection: TxDirection? = null,
+        confirmReviewed: Boolean = false,
+        saveMerchantRule: Boolean = false
+    ): EditTransactionResult = synchronized(finalizeLock) {
+        var savedRuleLogMeta: Pair<String, String>? = null
+        val outcome = store.runInTransaction {
+            val old = store.getTransaction(txId) ?: return@runInTransaction EditTransactionResult.NotFound
+            if (expectedRevision != null && old.revision != expectedRevision) {
+                return@runInTransaction EditTransactionResult.RevisionConflict
+            }
+
+            val finalMerchant = newMerchant?.trim()?.takeIf { it.isNotEmpty() } ?: old.merchant
+            val finalDirection = newDirection ?: old.direction
+            val finalSummary = newItemSummary?.trim()?.takeIf { it.isNotEmpty() } ?: old.itemSummary
+
+            val requestedCategory = newCategory?.trim()?.takeIf { it in AiClient.ALLOWED_CATEGORIES }
+            val finalCategory = when {
+                requestedCategory != null -> requestedCategory
+                finalDirection != old.direction -> when (finalDirection) {
+                    TxDirection.INTERNAL_TRANSFER -> "内部流转"
+                    TxDirection.IGNORED -> "忽略提醒"
+                    TxDirection.REFUND -> "退款冲抵"
+                    TxDirection.REIMBURSEMENT_OFFSET -> "AA/报销冲抵"
+                    TxDirection.INCOME -> AiClient.inferCategory(finalSummary, finalMerchant, TxDirection.INCOME)
+                    TxDirection.EXPENSE -> AiClient.inferCategory(finalSummary, finalMerchant, TxDirection.EXPENSE)
+                }
+                else -> old.category
+            }
+
+            val finalStatus = when {
+                finalDirection == TxDirection.INTERNAL_TRANSFER || finalDirection == TxDirection.IGNORED -> TxStatus.IGNORED
+                old.status == TxStatus.IGNORED -> TxStatus.RECORDED
+                confirmReviewed && old.status == TxStatus.NEEDS_REVIEW -> TxStatus.RECORDED
+                else -> old.status
+            }
+            val finalIgnoreReason = when {
+                finalStatus != TxStatus.IGNORED -> ""
+                old.ignoreReason.isNotBlank() && finalDirection == old.direction -> old.ignoreReason
+                finalDirection == TxDirection.INTERNAL_TRANSFER -> "用户手动标为内部互转"
+                else -> "用户手动标为误记/非交易通知"
+            }
+            val finalRescued = old.rescuedByUser || (old.status == TxStatus.IGNORED && finalStatus != TxStatus.IGNORED)
+            val finalRelatedTxId = if (confirmReviewed &&
+                old.status == TxStatus.NEEDS_REVIEW &&
+                old.aiModeUsed == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL &&
+                finalDirection != TxDirection.REFUND &&
+                finalDirection != TxDirection.REIMBURSEMENT_OFFSET
+            ) {
+                null
+            } else {
+                old.relatedTxId
+            }
+
+            val changed = finalMerchant != old.merchant ||
+                finalCategory != old.category ||
+                finalSummary != old.itemSummary ||
+                finalDirection != old.direction ||
+                finalStatus != old.status ||
+                finalIgnoreReason != old.ignoreReason ||
+                finalRelatedTxId != old.relatedTxId
+
+            val now = nowProvider()
+            var savedRule: UserMerchantRule? = null
+            var priorRulesForUndo: List<UserMerchantRule> = emptyList()
+            if (saveMerchantRule &&
+                (finalDirection == TxDirection.EXPENSE || finalDirection == TxDirection.INCOME) &&
+                !AiClient.isGenericMerchant(finalMerchant) &&
+                finalCategory in AiClient.ALLOWED_CATEGORIES
+            ) {
+                val normKey = AiClient.normalizeMerchantKey(finalMerchant)
+                if (normKey.length >= 2) {
+                    priorRulesForUndo = store.listUserRules().filter {
+                        it.normalizedMerchant == normKey && it.sourceScope.equals(finalDirection.name, ignoreCase = true)
+                    }
+                    savedRule = upsertMerchantRuleLocked(normKey, finalCategory, finalDirection.name, now)
+                    savedRuleLogMeta = finalDirection.name to finalCategory
+                }
+            }
+
+            if (!changed) {
+                return@runInTransaction if (savedRule != null) {
+                    EditTransactionResult.RuleOnlySaved(old)
+                } else {
+                    EditTransactionResult.NoChange
+                }
+            }
+
+            val updated = old.copy(
+                merchant = finalMerchant,
+                category = finalCategory,
+                itemSummary = finalSummary,
+                direction = finalDirection,
+                status = finalStatus,
+                ignoreReason = finalIgnoreReason,
+                rescuedByUser = finalRescued,
+                relatedTxId = finalRelatedTxId,
+                updatedAtMs = now,
+                revision = old.revision + 1
+            )
+            val inverseObj = JSONObject().apply {
+                put("transactions", JSONArray().put(BackupCodec.txToJson(old)))
+                if (savedRule != null) {
+                    put("ruleUndo", JSONObject().apply {
+                        put("expectedRuleId", savedRule.id)
+                        put("expectedRuleVersion", savedRule.ruleVersion)
+                        put("normalizedMerchant", savedRule.normalizedMerchant)
+                        put("sourceScope", savedRule.sourceScope)
+                        put("restoreRules", JSONArray().apply {
+                            for (pr in priorRulesForUndo) {
+                                put(JSONObject().apply {
+                                    put("id", pr.id)
+                                    put("sourceScope", pr.sourceScope)
+                                    put("normalizedMerchant", pr.normalizedMerchant)
+                                    put("category", pr.category)
+                                    put("ruleVersion", pr.ruleVersion)
+                                    put("createdAtMs", pr.createdAtMs)
+                                })
+                            }
+                        })
+                    })
+                }
+            }
+            val ch = TransactionChange(
+                opType = ChangeOpType.EDIT,
+                affectedTxIds = listOf(old.id),
+                beforeRevisions = mapOf(old.id to old.revision),
+                afterRevisions = mapOf(old.id to updated.revision),
+                inversePayloadJson = inverseObj.toString(),
+                createdAtMs = now
+            )
+            store.saveTransaction(updated)
+            store.saveChange(ch)
+            EditTransactionResult.Updated(updated, ch, ruleSaved = savedRule != null)
+        }
+
+        if (savedRuleLogMeta != null) {
+            store.addLog(
+                "USER_RULE",
+                "已更新商户分类规则：账单(${txId.take(8)}) 作用域=${savedRuleLogMeta!!.first} -> 分类=${savedRuleLogMeta!!.second}"
+            )
+        }
+        when (outcome) {
+            is EditTransactionResult.Updated -> {
+                val tx = outcome.transaction
+                store.addLog(
+                    "USER_EDIT",
+                    "已更新账单(${tx.id.take(8)})：方向=${tx.direction.name} / 分类=${tx.category} / 状态=${tx.status.name} / v${tx.revision}"
+                )
+                notifyChanged()
+            }
+            is EditTransactionResult.RuleOnlySaved -> {
+                notifyChanged()
+            }
+            else -> Unit
+        }
+        outcome
+    }
+
+    /**
+     * Parses and idempotently reconciles an official WeChat (.xlsx/.csv/.zip) or Alipay (.csv/.zip)
+     * statement into the local ledger.
+     * - Obeys strict lock hierarchy replayLock -> finalizeLock -> bufferLock.
+     * - Strong platform order IDs (canonical scr_<hash>) provide symmetric cross-channel idempotency
+     *   in BOTH ingestion orders (Screen -> Bill and Bill -> Screen).
+     * - NEVER silently auto-merges on fuzzy amount/time/channel similarity when the existing
+     *   transaction lacks a matching strong order ID: instead preserves the bill row as an independent
+     *   NEEDS_REVIEW transaction linked to the candidate so the user can either merge-backfill or
+     *   confirm both as distinct transactions (preventing silent loss of consecutive same-amount spends).
+     */
+    fun importOfficialBillBytes(
+        bytes: ByteArray,
+        password: CharArray? = null,
+        fileNameHint: String = "",
+        zoneId: java.time.ZoneId = java.time.ZoneId.systemDefault()
+    ): BillImportReport {
+        val doc = OfficialBillImporter.parseBytes(
+            bytes = bytes,
+            password = password,
+            fileNameHint = fileNameHint,
+            zoneId = zoneId,
+            profile = profile
+        )
+        return importOfficialBillDocument(doc)
+    }
+
+    fun importOfficialBillDocument(doc: ParsedBillDocument): BillImportReport {
+        var inserted = 0
+        var backfilled = 0
+        var skippedDuplicate = 0
+        var internalCount = 0
+        var needsReview = 0
+
+        synchronized(replayLock) {
+            flushExpired(forceAll = true)
+            synchronized(finalizeLock) {
+                val isRestoringNow = synchronized(bufferLock) { restoring }
+                if (isRestoringNow) {
+                    throw BillImportException("正在恢复备份，请稍后再导入官方账单")
+                }
+                val userRules = store.listUserRules()
+                val orderedRows = doc.rows.sortedBy { it.occurredAtMs }
+
+                for (row in orderedRows) {
+                    // 1. Strict strong-ID & row-fingerprint idempotency
+                    //    (symmetric with ScreenBillParser canonical scr_ / scr_ref_ event hashes)
+                    if (store.hasActiveSourceExternalId(row.externalId) ||
+                        store.hasActiveSourceFingerprint(row.shortFingerprint)
+                    ) {
+                        skippedDuplicate++
+                        continue
+                    }
+
+                    // For refund rows, resolve exact strong-ID parent expense link (supporting both identical orderNo
+                    // and Alipay "<origOrderNo>_<refundSeq>" convention) before falling back to heuristic lookup.
+                    val explicitRefundRelatedTxId: String? = if (row.direction == TxDirection.REFUND && !row.orderNo.isNullOrBlank()) {
+                        val baseOrder = row.orderNo.substringBefore('_')
+                        val parentExtId = ScreenBillParser.hashOrderId(row.platform.appPackage, baseOrder)
+                        store.findActiveTransactionsByExternalId(parentExtId)
+                            .firstOrNull { it.direction == TxDirection.EXPENSE }?.id
+                    } else {
+                        null
+                    }
+
+                    // 2. Weak similarity check (NO silent auto-merge without matching strong order ID!):
+                    //    If existing active transaction(s) match by amount/time/channel/merchant without a
+                    //    matching platform order ID, keep this official bill row as a SEPARATE independent
+                    //    NEEDS_REVIEW transaction so consecutive same-amount spends are NEVER swallowed,
+                    //    while offering 1-tap merge-backfill or confirm-independent in the detail sheet.
+                    val weakCandidates = if (row.direction != TxDirection.INTERNAL_TRANSFER) {
+                        findOfficialBillWeakCandidatesLocked(row)
+                    } else {
+                        emptyList()
+                    }
+
+                    val reviewReason: String?
+                    val suspectedDupTargetId: String?
+                    when {
+                        weakCandidates.size == 1 -> {
+                            val cand = weakCandidates.single()
+                            suspectedDupTargetId = cand.id
+                            reviewReason = "官方账单导入：3分钟内存在 1 笔同额同渠道既有记录（${cand.merchant}），因既有记录缺少平台单号未自动合并；可一键合并回填或确认为独立消费。"
+                        }
+                        weakCandidates.size > 1 -> {
+                            suspectedDupTargetId = null
+                            reviewReason = "官方账单导入：3分钟内存在 ${weakCandidates.size} 笔同额同渠道既有记录，因缺少平台单号未自动合并；请核对是否为独立消费。"
+                        }
+                        else -> {
+                            suspectedDupTargetId = null
+                            reviewReason = row.needsReviewReason
+                        }
+                    }
+
+                    val insertedTx = insertNewOfficialBillTransactionLocked(
+                        row = row,
+                        userRules = userRules,
+                        reviewReason = reviewReason,
+                        explicitRelatedTxId = explicitRefundRelatedTxId ?: suspectedDupTargetId
+                    )
+                    inserted++
+                    if (insertedTx.direction == TxDirection.INTERNAL_TRANSFER) {
+                        internalCount++
+                    }
+                    if (insertedTx.status == TxStatus.NEEDS_REVIEW) {
+                        needsReview++
+                    }
+                }
+            }
+        }
+
+        val report = BillImportReport(
+            platformName = doc.platform.appName,
+            totalRowsParsed = doc.rows.size,
+            insertedCount = inserted,
+            backfilledCount = backfilled,
+            skippedDuplicateCount = skippedDuplicate,
+            skippedNonCompletedCount = doc.skippedNonCompletedCount,
+            internalTransferCount = internalCount,
+            needsReviewCount = needsReview
+        )
+        store.addLog(
+            "BILL_IMPORT",
+            "${report.platformName}官方账单对账完成：新增 ${report.insertedCount}、待核对 ${report.needsReviewCount}、重复跳过 ${report.skippedDuplicateCount}、内部互转 ${report.internalTransferCount}、跳过非成交 ${report.skippedNonCompletedCount}"
+        )
+        if (inserted > 0 || backfilled > 0) {
+            notifyChanged()
+        }
+        return report
+    }
+
+    /**
+     * Explicit user-confirmed merge of a pending official-bill transaction into an existing
+     * notification-captured transaction (e.g. upgrading "未知商户" with the official bill's real
+     * merchant/item/category while moving the official bill's TransactionSource link onto targetTx
+     * so future re-imports remain 100% idempotent). Fully guarded by revisions and undoable.
+     */
+    fun mergeOfficialBillIntoTransaction(
+        billTxId: String,
+        targetTxId: String,
+        expectedBillRevision: Int? = null,
+        expectedTargetRevision: Int? = null
+    ): Pair<Transaction, TransactionChange>? = synchronized(finalizeLock) {
+        if (billTxId == targetTxId) return@synchronized null
+        val userRules = store.listUserRules()
+        val res = store.runInTransaction {
+            val billTx = store.getTransaction(billTxId) ?: return@runInTransaction null
+            val targetTx = store.getTransaction(targetTxId) ?: return@runInTransaction null
+            if (billTx.status == TxStatus.REVERTED || targetTx.status == TxStatus.REVERTED) {
+                return@runInTransaction null
+            }
+            if (billTx.amountMinor != targetTx.amountMinor || billTx.currency != targetTx.currency) {
+                return@runInTransaction null
+            }
+            val compatibleDir = billTx.direction == targetTx.direction ||
+                (billTx.direction == TxDirection.INCOME && targetTx.direction == TxDirection.REIMBURSEMENT_OFFSET) ||
+                (billTx.direction == TxDirection.REIMBURSEMENT_OFFSET && targetTx.direction == TxDirection.INCOME)
+            if (!compatibleDir) return@runInTransaction null
+            if (expectedBillRevision != null && billTx.revision != expectedBillRevision) {
+                return@runInTransaction null
+            }
+            if (expectedTargetRevision != null && targetTx.revision != expectedTargetRevision) {
+                return@runInTransaction null
+            }
+
+            val billPaired = store.listSourcesForTransaction(billTx.id)
+            val targetPaired = store.listSourcesForTransaction(targetTx.id)
+            val billSources = billPaired.map { it.first }
+            if (billSources.none { it.sourceType == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL }) {
+                return@runInTransaction null
+            }
+
+            val now = nowProvider()
+            val targetGeneric = AiClient.isGenericMerchant(targetTx.merchant)
+            val billConcrete = !AiClient.isGenericMerchant(billTx.merchant)
+            val shouldUpgradeMerchant = targetGeneric && billConcrete
+            val finalMerchant = if (shouldUpgradeMerchant) billTx.merchant else targetTx.merchant
+
+            val finalSummary = if ((targetTx.itemSummary.startsWith("未知商户") || targetTx.itemSummary == "${targetTx.merchant} 交易") &&
+                billTx.itemSummary.length >= 2 && !billTx.itemSummary.startsWith("未知商户")
+            ) {
+                billTx.itemSummary
+            } else {
+                targetTx.itemSummary
+            }
+
+            val genericCategories = setOf("日用", "副业/其他收入", "人情转账")
+            val userRule = AiClient.matchUserMerchantRule(userRules, finalMerchant, targetTx.direction)
+            val finalCategory = when {
+                userRule != null -> userRule.category
+                targetTx.category in genericCategories && billTx.category !in genericCategories -> billTx.category
+                shouldUpgradeMerchant && targetTx.category in genericCategories -> {
+                    AiClient.inferCategory("$finalSummary $finalMerchant", finalMerchant, targetTx.direction)
+                }
+                else -> targetTx.category
+            }
+
+            val finalPaymentMethod = if (targetTx.paymentMethod in setOf("微信", "支付宝", "默认钱包", "") &&
+                billTx.paymentMethod.isNotBlank()
+            ) {
+                billTx.paymentMethod
+            } else {
+                targetTx.paymentMethod
+            }
+
+            val updatedChannels = (targetTx.sourceChannels + billTx.sourceChannels).distinct()
+            val suffix = if (shouldUpgradeMerchant) {
+                " [用户确认合并官方账单回填]"
+            } else {
+                " [用户确认合并官方账单核验]"
+            }
+            val updatedTarget = targetTx.copy(
+                merchant = finalMerchant,
+                itemSummary = finalSummary,
+                category = finalCategory,
+                paymentMethod = finalPaymentMethod,
+                sourceChannels = updatedChannels,
+                mergedNotifications = targetTx.mergedNotifications + billTx.mergedNotifications,
+                status = if (targetTx.status == TxStatus.NEEDS_REVIEW) TxStatus.RECORDED else targetTx.status,
+                updatedAtMs = now,
+                revision = targetTx.revision + 1,
+                aiReasoning = targetTx.aiReasoning + suffix
+            )
+            val revertedBill = billTx.copy(
+                status = TxStatus.REVERTED,
+                updatedAtMs = now,
+                revision = billTx.revision + 1
+            )
+
+            val movedLinks = billPaired.map { (src, oldLink) ->
+                TransactionSourceLink(
+                    transactionId = updatedTarget.id,
+                    sourceId = src.id,
+                    linkRole = SourceLinkRole.CORROBORATING_CHANNEL,
+                    candidateId = oldLink.candidateId
+                )
+            }
+            val priorLinks = targetPaired.map { it.second } + billPaired.map { it.second }
+            val change = TransactionChange(
+                opType = ChangeOpType.MERGE,
+                affectedTxIds = listOf(targetTx.id, billTx.id),
+                beforeRevisions = mapOf(targetTx.id to targetTx.revision, billTx.id to billTx.revision),
+                afterRevisions = mapOf(targetTx.id to updatedTarget.revision, billTx.id to revertedBill.revision),
+                inversePayloadJson = JSONObject().apply {
+                    put("transactions", JSONArray().apply {
+                        put(BackupCodec.txToJson(targetTx))
+                        put(BackupCodec.txToJson(billTx))
+                    })
+                    put("restoreLinksTxIds", JSONArray().apply {
+                        put(targetTx.id)
+                        put(billTx.id)
+                    })
+                    put("restoreLinks", JSONArray().apply {
+                        for (l in priorLinks) {
+                            put(JSONObject().apply {
+                                put("transactionId", l.transactionId)
+                                put("sourceId", l.sourceId)
+                                put("linkRole", l.linkRole.name)
+                                put("candidateId", l.candidateId ?: JSONObject.NULL)
+                            })
+                        }
+                    })
+                }.toString(),
+                createdAtMs = now
+            )
+
+            // Detach from billTx before saving REVERTED status, and attach to updatedTarget atomically
+            store.deleteLinksForTransaction(billTx.id)
+            store.saveTransactionBundle(
+                transactions = listOf(updatedTarget, revertedBill),
+                sources = emptyList(),
+                links = movedLinks,
+                change = change
+            )
+            updatedTarget to change
+        }
+
+        if (res != null) {
+            store.addLog(
+                "BILL_MERGE",
+                "已手动合并官方账单(${billTxId.take(8)})至账单(${targetTxId.take(8)}) -> 状态=${res.first.status.name} / v${res.first.revision}"
+            )
+            notifyChanged()
+        }
+        res
+    }
+
+    private fun isBillChannelCompatible(
+        row: ParsedBillRow,
+        tx: Transaction,
+        existingSources: List<Pair<TransactionSource, TransactionSourceLink>>
+    ): Boolean {
+        val otherPkg = if (row.platform == OfficialBillPlatform.WECHAT) {
+            ScreenBillParser.PKG_ALIPAY
+        } else {
+            ScreenBillParser.PKG_WECHAT
+        }
+        if (existingSources.any { it.first.appPackage == otherPkg }) return false
+        val acquirerMatches = matchesPlatformAcquirer(row.platform.appPackage, "${tx.sanitizedText} ${tx.paymentMethod}")
+        return row.platform.appName in tx.sourceChannels ||
+            tx.paymentMethod.contains(row.platform.appName) ||
+            existingSources.any { it.first.appPackage == row.platform.appPackage } ||
+            acquirerMatches
+    }
+
+    private fun findOfficialBillWeakCandidatesLocked(row: ParsedBillRow): List<Transaction> {
+        val rawCandidates = store.findBackfillCandidates(
+            amountMinor = row.amountMinor,
+            currency = row.currency,
+            sinceMs = row.occurredAtMs - BILL_RECONCILE_WINDOW_MS,
+            untilMs = row.occurredAtMs + BILL_RECONCILE_WINDOW_MS
+        )
+        val rowHasConcreteMerchant = !AiClient.isGenericMerchant(row.merchant)
+        return rawCandidates.filter { tx ->
+            val dirMatches = when (row.direction) {
+                TxDirection.EXPENSE -> tx.direction == TxDirection.EXPENSE
+                TxDirection.INCOME -> tx.direction == TxDirection.INCOME || tx.direction == TxDirection.REIMBURSEMENT_OFFSET
+                TxDirection.REIMBURSEMENT_OFFSET -> tx.direction == TxDirection.REIMBURSEMENT_OFFSET || tx.direction == TxDirection.INCOME
+                TxDirection.REFUND -> tx.direction == TxDirection.REFUND
+                else -> false
+            }
+            if (!dirMatches) return@filter false
+
+            val existingSources = store.listSourcesForTransaction(tx.id)
+            if (existingSources.any { it.first.sourceType == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL }) {
+                return@filter false
+            }
+            if (!isBillChannelCompatible(row, tx, existingSources)) return@filter false
+
+            // Reject if existing tx already carries a DIFFERENT strong platform order ID
+            val conflictingOrder = existingSources.any { (src, _) ->
+                !src.externalId.isNullOrBlank() &&
+                    src.externalId != row.externalId &&
+                    src.externalId != row.screenCompatibleExternalId
+            }
+            if (conflictingOrder) return@filter false
+
+            val existingGeneric = AiClient.isGenericMerchant(tx.merchant)
+            val merchantCompatible = existingGeneric ||
+                !rowHasConcreteMerchant ||
+                tx.merchant.contains(row.merchant) ||
+                row.merchant.contains(tx.merchant)
+            merchantCompatible
+        }
+    }
+
+    private fun insertNewOfficialBillTransactionLocked(
+        row: ParsedBillRow,
+        userRules: List<UserMerchantRule>,
+        reviewReason: String?,
+        explicitRelatedTxId: String? = null
+    ): Transaction {
+        val now = nowProvider()
+        val sanitizedMerchant = PrivacySanitizer.sanitize(row.merchant, profile).first.trim().ifBlank { row.merchant }
+        val sanitizedItem = PrivacySanitizer.sanitize(row.itemSummary, profile).first.trim().ifBlank { row.itemSummary }
+
+        val userRule = AiClient.matchUserMerchantRule(userRules, sanitizedMerchant, row.direction)
+        val officialCat = AiClient.mapOfficialAlipayCategory(row.officialCategory, row.direction)
+        val finalCategory = when {
+            userRule != null -> userRule.category
+            officialCat != null -> officialCat
+            else -> AiClient.inferCategory("${row.tradeType} $sanitizedItem $sanitizedMerchant", sanitizedMerchant, row.direction)
+        }
+
+        val status = when {
+            reviewReason != null -> TxStatus.NEEDS_REVIEW
+            row.direction == TxDirection.INTERNAL_TRANSFER || row.direction == TxDirection.IGNORED -> TxStatus.IGNORED
+            else -> TxStatus.RECORDED
+        }
+        val ignoreReason = if (status == TxStatus.IGNORED) {
+            "${row.platform.appName}官方账单判定为内部流转/不计收支（${row.tradeType.ifBlank { row.officialCategory.ifBlank { "中性交易" } }}）。"
+        } else {
+            ""
+        }
+        val reasoning = reviewReason ?: when (row.direction) {
+            TxDirection.INTERNAL_TRANSFER -> ignoreReason
+            TxDirection.REFUND -> "${row.platform.appName}官方账单导入：商户退款冲抵支出。"
+            TxDirection.REIMBURSEMENT_OFFSET -> "${row.platform.appName}官方账单导入：群收款/AA分摊返还冲抵。"
+            TxDirection.INCOME -> "${row.platform.appName}官方账单导入：真实资金收入。"
+            else -> "${row.platform.appName}官方账单导入：补齐离线消费记录。"
+        }
+
+        val relatedTxId = explicitRelatedTxId ?: if (row.direction == TxDirection.REFUND) {
+            store.findRecentExpenseForRefund(
+                amountMinor = row.amountMinor,
+                currency = row.currency,
+                merchant = sanitizedMerchant,
+                sinceMs = row.occurredAtMs - 30L * 86400_000L
+            )?.id
+        } else {
+            null
+        }
+
+        val (deepLink, deepLinkLabel) = DEEP_LINKS[row.platform.appPackage]
+            ?: ("walletwatcher://detail" to "查看${row.platform.appName}原账单")
+
+        val txId = UUID.randomUUID().toString()
+        val tx = Transaction(
+            id = txId,
+            occurredAtMs = row.occurredAtMs,
+            observedAtMs = now,
+            updatedAtMs = now,
+            revision = 1,
+            direction = row.direction,
+            amountMinor = row.amountMinor,
+            currency = row.currency,
+            scale = row.scale,
+            merchant = sanitizedMerchant,
+            itemSummary = sanitizedItem,
+            category = finalCategory,
+            paymentMethod = row.paymentMethod,
+            sourceChannels = listOf("${row.platform.appName}官方账单"),
+            mergedNotifications = 1,
+            status = status,
+            ignoreReason = ignoreReason,
+            deepLink = deepLink,
+            deepLinkLabel = deepLinkLabel,
+            sanitizedText = row.sanitizedSummaryLine,
+            aiModeUsed = OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL,
+            aiReasoning = reasoning,
+            relatedTxId = relatedTxId
+        )
+
+        val billSource = buildBillTransactionSource(row, sanitizedMerchant, now)
+        val link = TransactionSourceLink(
+            transactionId = tx.id,
+            sourceId = billSource.id,
+            linkRole = SourceLinkRole.PRIMARY_PAYMENT,
+            candidateId = "c1"
+        )
+
+        store.saveTransactionBundle(
+            transactions = listOf(tx),
+            sources = listOf(billSource),
+            links = listOf(link),
+            change = null
+        )
+        return tx
+    }
+
+    private fun buildBillTransactionSource(
+        row: ParsedBillRow,
+        sanitizedMerchant: String,
+        nowMs: Long
+    ): TransactionSource {
+        val role = when (row.direction) {
+            TxDirection.EXPENSE -> AmountRole.PAID
+            else -> AmountRole.PRINCIPAL
+        }
+        return TransactionSource(
+            id = UUID.randomUUID().toString(),
+            sourceType = OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL,
+            appPackage = row.platform.appPackage,
+            appName = "${row.platform.appName}官方账单",
+            externalId = row.externalId,
+            observedAtMs = nowMs,
+            sourceEventTimeMs = row.occurredAtMs,
+            amountCandidates = listOf(
+                AmountCandidate(
+                    candidateId = "c1",
+                    amountMinor = row.amountMinor,
+                    currency = row.currency,
+                    scale = row.scale,
+                    role = role
+                )
+            ),
+            matcherVersion = "v3-bill-import-1",
+            shortFingerprint = row.shortFingerprint,
+            cardTail = CARD_TAIL_REGEX.find(row.paymentMethod)?.groupValues?.getOrNull(1),
+            merchantHint = if (sanitizedMerchant == "未知商户") "" else sanitizedMerchant,
+            channelLabel = row.paymentMethod
+        )
+    }
+
     fun markAsReimbursementOffset(
         txId: String,
         relatedExpenseId: String? = null,
@@ -1114,14 +1825,18 @@ class LedgerEngine(
                 }
             }
 
-            // Restore prior transaction states with incremented revision
+            // Restore prior transaction states with incremented revision (preserving local sanitizedText omitted from backup codec)
             val txArr = inv.optJSONArray("transactions")
             if (txArr != null) {
                 for (i in 0 until txArr.length()) {
                     val prev = BackupCodec.txFromJson(txArr.getJSONObject(i))
                     val cur = store.getTransaction(prev.id)
                     val nextRev = (cur?.revision ?: prev.revision) + 1
-                    val restored = prev.copy(updatedAtMs = now, revision = nextRev)
+                    val restored = prev.copy(
+                        sanitizedText = prev.sanitizedText.ifBlank { cur?.sanitizedText.orEmpty() },
+                        updatedAtMs = now,
+                        revision = nextRev
+                    )
                     store.saveTransaction(restored)
                     afterUndoRevs[restored.id] = nextRev
                 }
@@ -1155,6 +1870,51 @@ class LedgerEngine(
                     store.deleteLinksForTransaction(tid)
                     val toSave = groupedByTx[tid].orEmpty()
                     if (toSave.isNotEmpty()) store.saveLinks(toSave)
+                }
+            }
+
+            // Roll back any UserMerchantRule created/overwritten during this EDIT operation
+            // ONLY if the rule is still at the exact ruleVersion written by this edit (never clobber
+            // a newer UserMerchantRule explicitly saved by a later edit on another transaction!).
+            val ruleUndo = inv.optJSONObject("ruleUndo")
+            if (ruleUndo != null) {
+                val expectedId = ruleUndo.optString("expectedRuleId", ruleUndo.optString("deleteRuleId", ""))
+                val expectedVersion = ruleUndo.optInt("expectedRuleVersion", -1)
+                val normMerchant = ruleUndo.optString("normalizedMerchant", "")
+                val scope = ruleUndo.optString("sourceScope", "")
+                if (expectedId.isNotBlank()) {
+                    val allRules = store.listUserRules()
+                    val currentById = allRules.firstOrNull { it.id == expectedId }
+                    val sameScopeRules = if (normMerchant.isNotBlank() && scope.isNotBlank()) {
+                        allRules.filter {
+                            it.normalizedMerchant == normMerchant && it.sourceScope.equals(scope, ignoreCase = true)
+                        }
+                    } else {
+                        listOfNotNull(currentById)
+                    }
+                    val versionUnchanged = currentById != null &&
+                        (expectedVersion <= 0 || currentById.ruleVersion == expectedVersion) &&
+                        sameScopeRules.size == 1 &&
+                        sameScopeRules.single().id == expectedId
+                    if (versionUnchanged) {
+                        store.deleteUserRule(expectedId)
+                        val restoreRules = ruleUndo.optJSONArray("restoreRules")
+                        if (restoreRules != null) {
+                            for (i in 0 until restoreRules.length()) {
+                                val ro = restoreRules.getJSONObject(i)
+                                store.saveUserRule(
+                                    UserMerchantRule(
+                                        id = ro.getString("id"),
+                                        sourceScope = ro.optString("sourceScope", "*"),
+                                        normalizedMerchant = ro.getString("normalizedMerchant"),
+                                        category = ro.getString("category"),
+                                        ruleVersion = ro.optInt("ruleVersion", 1),
+                                        createdAtMs = ro.optLong("createdAtMs", 0L)
+                                    )
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1356,7 +2116,8 @@ class LedgerEngine(
         }
 
         var direction = ai.direction
-        var category = ai.category
+        val matchedUserRule = AiClient.matchUserMerchantRule(store.listUserRules(), ai.merchant, direction)
+        var category = matchedUserRule?.category ?: ai.category
         var status = when {
             payload.ambiguityReason != null -> TxStatus.NEEDS_REVIEW
             direction == TxDirection.INTERNAL_TRANSFER || direction == TxDirection.IGNORED -> TxStatus.IGNORED
@@ -1742,7 +2503,7 @@ class LedgerEngine(
             ACCOUNT_CREDIT_VOUCHER_REGEX.containsMatchIn(clauseActionText)
     }
 
-    private fun isFinanceRelated(text: String): Boolean {
+    private fun isFinanceRelated(text: String, appPackage: String = ""): Boolean {
         if (FAILED_TX_KEYWORDS.any { text.contains(it) }) {
             return false
         }
@@ -1772,7 +2533,10 @@ class LedgerEngine(
         }
 
         val hasContextualNoise = CONTEXTUAL_NOISE_KEYWORDS.any { text.contains(it) } ||
-            RATE_QUOTE_SUFFIX_REGEX.containsMatchIn(text)
+            RATE_QUOTE_SUFFIX_REGEX.containsMatchIn(text) ||
+            FULL_REDUCTION_PROMO_REGEX.containsMatchIn(text) ||
+            STACK_RED_PACKET_PROMO_REGEX.containsMatchIn(text) ||
+            CONSUMER_PROMO_THRESHOLD_REGEX.containsMatchIn(text)
         if (hasContextualNoise) {
             val isRealVoucher = nonPendingClauses
                 .map { stripBrandNoise(it) }
@@ -1781,6 +2545,17 @@ class LedgerEngine(
         }
 
         val nonPendingActionText = nonPendingClauses.joinToString(" ") { stripBrandNoise(it) }
+
+        // Non-financial consumer apps (Meituan, Taobao, PDD, JD, Douyin, Didi) are NOT bank/wallet income
+        // accounts: strictly require completed-tense payment/debit/refund/repayment actions bound to amounts
+        // so generic marketing verbs like "消费满100元享会员权益" or "支持7天无理由退款" never slip through.
+        if (appPackage in NON_FINANCIAL_CONSUMER_PACKAGES) {
+            val hasCompletedConsumerAction = CONSUMER_PLATFORM_COMPLETED_ACTIONS.any {
+                nonPendingActionText.contains(it, ignoreCase = true)
+            } || CONSUMER_PAID_AMOUNT_REGEX.containsMatchIn(nonPendingActionText)
+            return hasCompletedConsumerAction && nonPendingClauses.any { DIGIT_REGEX.containsMatchIn(it) }
+        }
+
         val hasTransactionAction = TRANSACTION_ACTION_KEYWORDS.any { nonPendingActionText.contains(it, ignoreCase = true) } ||
             PAID_AMOUNT_ACTION_REGEX.containsMatchIn(nonPendingActionText) ||
             RECEIVED_AMOUNT_ACTION_REGEX.containsMatchIn(nonPendingActionText)
@@ -2005,6 +2780,34 @@ class LedgerEngine(
     }
 
     companion object {
+        private const val BILL_RECONCILE_WINDOW_MS = 180_000L
+
+        // Consumer/e-commerce/food/ride platforms are strictly separated from financial settlement channels
+        // (WeChat, Alipay, UnionPay, DCEP, Banks, SMS): they must never generate cash INCOME from promo pushes.
+        val NON_FINANCIAL_CONSUMER_PACKAGES: Set<String> = setOf(
+            "com.sankuai.meituan",
+            "com.sankuai.meituan.takeoutnew",
+            "com.taobao.taobao",
+            "com.xunmeng.pinduoduo",
+            "com.jingdong.app.mall",
+            "com.ss.android.ugc.aweme",
+            "com.sdu.didi.psnger"
+        )
+
+        private val CONSUMER_PLATFORM_COMPLETED_ACTIONS = listOf(
+            "支付成功", "已支付", "成功支付", "支付了",
+            "付款成功", "已付款", "成功付款",
+            "已扣款", "扣款成功", "已扣", "实际扣款", "自动续费扣款", "已自动扣款", "本次扣款", "本次已扣",
+            "已消费", "消费成功",
+            "退款成功", "已退款", "已退回", "原路退回", "退回原账户", "退货退款成功", "退货成功",
+            "还款成功", "已还款"
+        )
+        private val CONSUMER_PAID_AMOUNT_REGEX = Regex(
+            """(?:实付|已付|已支付|支付了|付款了|已消费|已扣款|已扣|实际扣款|本次扣款|已退款|已退回|原路退回)\s*(?:人民币|CNY|RMB|[¥￥$€£])?\s*\d""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CONSUMER_PROMO_THRESHOLD_REGEX = Regex("""(?:消费|付款|下单|购物|实付)\s*满\s*\d+(?:\.\d{1,2})?\s*元?""")
+
         private val DIGIT_REGEX = Regex("""\d""")
         private val CARD_TAIL_REGEX = Regex("""(?:(?:尾号|卡号)为?|\*{2,4})\s*(?:\d{8,15})?(\d{4})(?!\d)""")
         private val TRANSFER_SEMANTIC_WORDS = listOf("转入", "转出", "转账", "汇款", "跨行")
@@ -2015,6 +2818,8 @@ class LedgerEngine(
         private val PAID_AMOUNT_OVERRIDE_REGEX = Regex("""实付\s*(?:人民币|CNY|RMB|[¥￥$€£])?\s*\d""", RegexOption.IGNORE_CASE)
         private val ACCOUNT_CREDIT_VOUCHER_REGEX = Regex("""(?:已入账|入账|已存入|存入)\s*(?:人民币|CNY|RMB|[¥￥$€£])?\s*\d""", RegexOption.IGNORE_CASE)
         private val RATE_QUOTE_SUFFIX_REGEX = Regex("""元(?:/(?:月|天|日|周|小时|年)|起(?=$|[\s，。,;；)）!！?？/]))""")
+        private val FULL_REDUCTION_PROMO_REGEX = Regex("""满\s*\d+(?:\.\d{1,2})?\s*元?\s*减\s*\d+(?:\.\d{1,2})?\s*元?""")
+        private val STACK_RED_PACKET_PROMO_REGEX = Regex("""(?:叠加|送你|送您|可领|领)\s*\d+(?:\.\d{1,2})?\s*元?\s*(?:外卖|美团|消费|抵扣|满减|无门槛|膨胀|通用)?红包""")
 
         private val FAILED_TX_KEYWORDS = listOf(
             "交易失败", "付款失败", "支付失败", "扣款失败", "转账失败", "还款失败", "退款失败",
@@ -2023,9 +2828,10 @@ class LedgerEngine(
 
         // Unconditionally non-transactional domains (never appear in completed payment/salary vouchers)
         private val HARD_NOISE_KEYWORDS = listOf(
-            "验证码", "动态密码", "校验码", "短信验证", "安全验证",
+            "验证码", "动态密码", "校验码", "短信验证", "安全验证", "解压密码", "账单密码",
             "岗位信息", "职位信息", "推荐岗位", "新职位",
             "发来一份", "给你发来", "向你推荐", "为你推荐", "在线直聊",
+            "优惠消息", "限时优惠", "下单立享", "戳>>",
             "提额", "授信额度", "最高可借", "最高可贷", "可借额度", "日利率", "年化利率", "额度已生效", "邀您开通",
             "开启免密", "开通免密", "免密额度", "以内免密",
             "本周账单", "本月账单", "账单报告", "账单总结", "年度账单", "消费报告", "收支报告", "周报", "月报",
@@ -2040,6 +2846,12 @@ class LedgerEngine(
             "薪资", "月薪", "日薪", "年薪", "底薪", "起薪",
             "已签收", "已发货", "派送中", "快递已",
             "优惠券", "代金券", "神券", "消费券", "立减券", "立减金", "满减", "领券",
+            "现金券", "满减券", "折扣券", "抵用券", "外卖券", "团购券",
+            "外卖红包", "美团红包", "平台红包", "无门槛红包", "膨胀红包", "通用红包", "购物红包",
+            "抵扣红包", "消费红包", "满减红包", "团购红包", "打车红包", "店铺红包", "专属红包",
+            "新人红包", "翻倍红包", "天天领红包", "叠加红包", "红包已到账", "红包到账",
+            "津贴", "补贴金", "体验金", "福利金", "淘金币", "美团币",
+            "快去下单", "立即下单", "点外卖", "即将过期", "今日到期", "限时有效", "已发放至", "已放入",
             "申领指南", "补贴申领", "达标可领", "预提取", "活动规则", "待领取", "可领取", "免费领",
             "红包雨", "抽奖", "立省", "降价", "预售", "秒杀", "点击领取", "立即领取", "去使用", "助力",
             "账单已出", "本期应还", "应还金额", "最低还款", "还款提醒", "待还款", "最后还款日"
