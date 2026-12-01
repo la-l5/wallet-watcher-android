@@ -49,6 +49,8 @@ import com.walletwatcher.app.core.AiClient
 import com.walletwatcher.app.core.AiConfig
 import com.walletwatcher.app.core.ApkInstallPreflight
 import com.walletwatcher.app.core.AppUpdater
+import com.walletwatcher.app.core.BackupCodec
+import com.walletwatcher.app.core.BackupException
 import com.walletwatcher.app.core.BillImportException
 import com.walletwatcher.app.core.BillImportReport
 import com.walletwatcher.app.core.BillPasswordRequiredException
@@ -179,8 +181,9 @@ class MainActivity : AppCompatActivity() {
         ) { pwd ->
             screenScope.launch {
                 try {
-                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("无法读取备份文件")
+                    val bytes = contentResolver.openInputStream(uri)?.use {
+                        BackupCodec.readBoundedBytes(it, BackupCodec.MAX_CONTAINER_BYTES)
+                    } ?: throw BackupException("无法读取备份文件")
                     val report = app.backupManager.restoreEncryptedBackup(bytes, pwd)
                     val summaryLine = report.currencyChecks.joinToString("，") { c ->
                         "${c.currency} ${c.txCount}笔/${MoneyMath.formatUnsignedMinor(c.totalAmountMinor, c.currency, c.scale)}"
@@ -1024,17 +1027,17 @@ class MainActivity : AppCompatActivity() {
 
             if (tx.status == TxStatus.NEEDS_REVIEW) {
                 bannerDetailReview.visibility = View.VISIBLE
-                tvDetailReviewHint.text = "待核对：${tx.aiReasoning.ifBlank { "请核对金额、商户与分类" }}"
+                tvDetailReviewHint.text = "待核对：${tx.aiReasoning.ifBlank { "请核对金额、商户与分类" }.replace("独立消费", "独立记录")}"
                 when (mergeAction) {
                     is LedgerEngine.DetailMergeAction.EqualMerge -> {
                         btnMergeIntoCandidate.visibility = View.VISIBLE
                         btnMergeIntoCandidate.text = "合并回填「${mergeAction.target.merchant.take(8)}」"
-                        btnConfirmReviewed.text = "保留为独立消费"
+                        btnConfirmReviewed.text = "保留为独立记录"
                     }
                     is LedgerEngine.DetailMergeAction.SplitFundingLink -> {
                         btnMergeIntoCandidate.visibility = View.VISIBLE
                         btnMergeIntoCandidate.text = "关联为「${mergeAction.target.merchant.take(8)}」分摊"
-                        btnConfirmReviewed.text = "保留为独立消费"
+                        btnConfirmReviewed.text = "保留为独立记录"
                     }
                     null -> {
                         btnMergeIntoCandidate.visibility = View.GONE
@@ -1086,8 +1089,7 @@ class MainActivity : AppCompatActivity() {
                                 )
                                 val refreshed = app.engine.store.getTransaction(currentTx.id)
                                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
-                                val refreshedChange = app.engine.store.listChanges(30)
-                                    .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
+                                val refreshedChange = app.engine.findLatestUndoableChangeForTransaction(currentTx.id)
                                 val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                                 withContext(Dispatchers.Main) {
                                     if (isDestroyed || isFinishing || !sheet.isShowing) return@withContext
@@ -1198,6 +1200,10 @@ class MainActivity : AppCompatActivity() {
                     "EDIT" -> "撤销上次编辑"
                     "IGNORE" -> "撤销忽略"
                     "RESTORE" -> "撤销恢复"
+                    "RESCUE" -> "撤销恢复"
+                    "MERGE" -> "撤销合并"
+                    "MARK_INTERNAL" -> "撤销标为内部互转"
+                    "MARK_OFFSET" -> "撤销标为冲抵"
                     "SPLIT" -> "撤销拆分"
                     "OFFICIAL_MERGE" -> "撤销账单合并"
                     else -> "撤销上次操作(${latestChange.opType.name})"
@@ -1275,8 +1281,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 val refreshed = app.engine.store.getTransaction(currentTx.id)
                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
-                val refreshedChange = app.engine.store.listChanges(30)
-                    .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
+                val refreshedChange = app.engine.findLatestUndoableChangeForTransaction(currentTx.id)
                 val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
@@ -1312,13 +1317,12 @@ class MainActivity : AppCompatActivity() {
                     expectedRevision = currentTx.revision,
                     newMerchant = typedMerchant,
                     newItemSummary = typedSummary.ifEmpty { null },
-                    confirmReviewed = true,
+                    confirmReviewed = false,
                     saveMerchantRule = false
                 )
                 val refreshed = app.engine.store.getTransaction(currentTx.id)
                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
-                val refreshedChange = app.engine.store.listChanges(30)
-                    .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
+                val refreshedChange = app.engine.findLatestUndoableChangeForTransaction(currentTx.id)
                 val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
@@ -1403,8 +1407,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 val refreshed = app.engine.store.getTransaction(currentTx.id)
                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
-                val refreshedChange = app.engine.store.listChanges(30)
-                    .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
+                val refreshedChange = app.engine.findLatestUndoableChangeForTransaction(currentTx.id)
                 val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
@@ -1438,7 +1441,7 @@ class MainActivity : AppCompatActivity() {
                     if (isDestroyed || isFinishing) return@withContext
                     Toast.makeText(
                         this@MainActivity,
-                        if (rescued != null) "已捞回主账本（记为真实支出）" else "捞回失败（记录可能已被修改）",
+                        if (rescued != null) "已恢复至主账本（重分类为支出）" else "恢复失败（记录可能已被修改）",
                         Toast.LENGTH_SHORT
                     ).show()
                     if (rescued != null) sheet.dismiss()
@@ -1453,7 +1456,7 @@ class MainActivity : AppCompatActivity() {
                     if (isDestroyed || isFinishing) return@withContext
                     Toast.makeText(
                         this@MainActivity,
-                        if (rescued != null) "已捞回主账本（记为真实收入）" else "捞回失败（记录可能已被修改）",
+                        if (rescued != null) "已恢复至主账本（重分类为收入）" else "恢复失败（记录可能已被修改）",
                         Toast.LENGTH_SHORT
                     ).show()
                     if (rescued != null) sheet.dismiss()
@@ -1502,8 +1505,7 @@ class MainActivity : AppCompatActivity() {
         screenScope.launch {
             val latestTx = app.engine.store.getTransaction(initialTx.id) ?: initialTx
             val sources = app.engine.store.listSourcesForTransaction(latestTx.id)
-            val latestChange = app.engine.store.listChanges(30)
-                .firstOrNull { latestTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
+            val latestChange = app.engine.findLatestUndoableChangeForTransaction(latestTx.id)
             val mergeAction = app.engine.findDetailMergeAction(latestTx.id)
             withContext(Dispatchers.Main) {
                 if (!isDestroyed && !isFinishing && sheet.isShowing) {
@@ -2119,8 +2121,8 @@ class MainActivity : AppCompatActivity() {
                         val ignoredId = conflict.strongIdIgnoredTxId
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("该单号此前已被忽略")
-                            .setMessage("账本「内部/忽略」中已存在同强单号记录，已阻止重复入账。你可以直接前往查看并一键恢复。")
-                            .setPositiveButton("去查看/恢复") { _, _ ->
+                            .setMessage("账本「内部/忽略」中已存在同强单号记录，已阻止重复入账。你可以前往查看详情，按需撤销误记或手动恢复为支出/收入。")
+                            .setPositiveButton("去查看") { _, _ ->
                                 openIgnoredTransactionById(ignoredId)
                                 onDone()
                             }
@@ -2156,7 +2158,7 @@ class MainActivity : AppCompatActivity() {
             }
         val ignoredTxId = conflict.strongIdIgnoredTxId
         if (ignoredTxId != null) {
-            builder.setNeutralButton("去查看/恢复") { _, _ ->
+            builder.setNeutralButton("去查看") { _, _ ->
                 openIgnoredTransactionById(ignoredTxId)
                 onDone()
             }
@@ -2201,6 +2203,9 @@ class MainActivity : AppCompatActivity() {
             appendLine("• 幂等跳过：${report.skippedDuplicateCount} 笔（同单号已存在，未重复）")
             appendLine("• 内部互转：${report.internalTransferCount} 笔（已归入内部/忽略）")
             appendLine("• 跳过非成交：${report.skippedNonCompletedCount} 笔（未付款/关闭等）")
+            if (report.skippedMalformedCount > 0) {
+                appendLine("• 格式异常跳过：${report.skippedMalformedCount} 行（日期或金额格式无效）")
+            }
             if (report.needsReviewCount > 0) {
                 appendLine("• 待核对：${report.needsReviewCount} 笔（含疑似与既有通知重复的记录；点主账本「待核对」可一键合并回填或确认独立）")
             }
@@ -2238,7 +2243,7 @@ class MainActivity : AppCompatActivity() {
                 app.engine.flushExpired(forceAll = true)
                 withContext(Dispatchers.Main) {
                     refreshUi()
-                    Toast.makeText(this@MainActivity, "自检完成！主账本应记 1 笔 ¥12.00，内部/忽略栏应拦 2 笔", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "自检完成！主账本已入账 2 笔（含 1 笔待核对），内部/忽略栏已拦 2 笔", Toast.LENGTH_LONG).show()
                 }
             } finally {
                 withContext(Dispatchers.Main) {

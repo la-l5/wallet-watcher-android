@@ -1,0 +1,127 @@
+appId: com.walletwatcher.app.debug
+---
+# Precondition: host cleared com.walletwatcher.app.debug and ran DebugE2eSeedInstrumentation
+# to inject the synthetic 65.45 cross-channel NEEDS_REVIEW fixture via ingestNotification + flushExpired.
+- launchApp:
+    clearState: false
+    permissions:
+      all: allow
+
+# 1. Verify initial state: 2 active records, 1 NEEDS_REVIEW, ¥130.90 total
+- extendedWaitUntil:
+    visible: "主账本(2)"
+    timeout: 10000
+- assertVisible: "待核对(1)"
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/tvNetExpense"
+    text: "¥130.90"
+- assertVisible: "合成商户甲"
+
+# 2. Filter to NEEDS_REVIEW, open bank alert detail, verify merge & independent-record buttons
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/btnFilterNeedsReview"
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tvTitle"
+    index: 0
+- extendedWaitUntil:
+    visible:
+      id: "com.walletwatcher.app.debug:id/btnMergeIntoCandidate"
+    timeout: 5000
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnMergeIntoCandidate"
+    text: "合并回填「合成商户甲」"
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnConfirmReviewed"
+    text: "保留为独立记录"
+
+# 3. Verify P0-2: tapping Save merchant/summary with unchanged text must NOT clear NEEDS_REVIEW
+- scrollUntilVisible:
+    element:
+      id: "com.walletwatcher.app.debug:id/btnDetailSaveText"
+    direction: DOWN
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/btnDetailSaveText"
+- scrollUntilVisible:
+    element:
+      id: "com.walletwatcher.app.debug:id/btnMergeIntoCandidate"
+    direction: UP
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnMergeIntoCandidate"
+    text: "合并回填「合成商户甲」"
+
+# 4. Confirm explicit equal-amount merge -> 1 record, 0 NEEDS_REVIEW, ¥65.45
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/btnMergeIntoCandidate"
+- extendedWaitUntil:
+    visible: "主账本(1)"
+    timeout: 8000
+- assertVisible: "待核对(0)"
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/tvNetExpense"
+    text: "¥65.45"
+
+# 5. Switch to All, open retained 合成商户甲 detail, verify 2 sources, and undo merge
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/btnFilterAll"
+- tapOn: "合成商户甲"
+- extendedWaitUntil:
+    visible: "关闭"
+    timeout: 5000
+- scrollUntilVisible:
+    element:
+      id: "com.walletwatcher.app.debug:id/btnToggleSources"
+    direction: DOWN
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnToggleSources"
+    text: ".*共 2 条.*"
+- scrollUntilVisible:
+    element:
+      id: "com.walletwatcher.app.debug:id/btnDetailUndoLast"
+    direction: DOWN
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnDetailUndoLast"
+    text: "撤销合并"
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/btnDetailUndoLast"
+
+# 6. Verify full rollback: 2 records, 1 NEEDS_REVIEW, ¥130.90, 1 source each, no stale undo button on reopen
+- extendedWaitUntil:
+    visible: "主账本(2)"
+    timeout: 8000
+- assertVisible: "待核对(1)"
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/tvNetExpense"
+    text: "¥130.90"
+- tapOn: "合成商户甲"
+- extendedWaitUntil:
+    visible: "关闭"
+    timeout: 5000
+- scrollUntilVisible:
+    element:
+      id: "com.walletwatcher.app.debug:id/btnToggleSources"
+    direction: DOWN
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnToggleSources"
+    text: ".*共 1 条.*"
+- assertNotVisible:
+    id: "com.walletwatcher.app.debug:id/btnDetailUndoLast"
+- tapOn: "关闭"
+
+# 7. Also verify restored NEEDS_REVIEW bank record has its own 1 source and merge button back
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/btnFilterNeedsReview"
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tvTitle"
+    index: 0
+- extendedWaitUntil:
+    visible:
+      id: "com.walletwatcher.app.debug:id/btnMergeIntoCandidate"
+    timeout: 5000
+- scrollUntilVisible:
+    element:
+      id: "com.walletwatcher.app.debug:id/btnToggleSources"
+    direction: DOWN
+- assertVisible:
+    id: "com.walletwatcher.app.debug:id/btnToggleSources"
+    text: ".*共 1 条.*"
+- tapOn: "关闭"

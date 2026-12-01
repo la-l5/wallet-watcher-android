@@ -62,7 +62,8 @@ data class ParsedBillRow(
 data class ParsedBillDocument(
     val platform: OfficialBillPlatform,
     val rows: List<ParsedBillRow>,
-    val skippedNonCompletedCount: Int
+    val skippedNonCompletedCount: Int,
+    val skippedMalformedCount: Int = 0
 )
 
 data class BillImportReport(
@@ -73,7 +74,8 @@ data class BillImportReport(
     val skippedDuplicateCount: Int,
     val skippedNonCompletedCount: Int,
     val internalTransferCount: Int,
-    val needsReviewCount: Int
+    val needsReviewCount: Int,
+    val skippedMalformedCount: Int = 0
 )
 
 /**
@@ -198,16 +200,17 @@ object OfficialBillImporter {
         val budget = DecompressionBudget(maxTotalDecompressedBytes)
         val (payloadBytes, resolvedName, alreadyVerifiedXlsx) = unwrapArchiveIfNeeded(bytes, password, fileNameHint, budget)
         val isXlsx = alreadyVerifiedXlsx || isXlsxWorkbookBytes(payloadBytes, budget)
-        val rows = if (isXlsx) {
-            parseXlsxRows(payloadBytes, budget, maxRows)
+        val (rows, numericColsByRow) = if (isXlsx) {
+            val table = parseXlsxTable(payloadBytes, budget, maxRows)
+            table.rows to table.numericColsByRow
         } else {
             val text = decodeTextAutoCharset(payloadBytes)
-            parseCsvRows(text, maxRows)
+            parseCsvRows(text, maxRows) to null
         }
         if (rows.isEmpty()) {
             throw BillImportException("未能从文件（${resolvedName.ifBlank { "账单文件" }}）读取到有效表格内容")
         }
-        return parseTableRows(rows, zoneId, profile, maxRows)
+        return parseTableRows(rows, zoneId, profile, maxRows, numericColsByRow)
     }
 
     private data class UnwrappedPayload(
@@ -481,11 +484,22 @@ object OfficialBillImporter {
         return rows
     }
 
+    private data class ParsedXlsxTable(
+        val rows: List<List<String>>,
+        val numericColsByRow: List<Set<Int>>
+    )
+
     internal fun parseXlsxRows(
         xlsxBytes: ByteArray,
         budget: DecompressionBudget = DecompressionBudget(MAX_TOTAL_DECOMPRESSED_BYTES),
         maxDataRows: Int = MAX_ROWS
-    ): List<List<String>> {
+    ): List<List<String>> = parseXlsxTable(xlsxBytes, budget, maxDataRows).rows
+
+    private fun parseXlsxTable(
+        xlsxBytes: ByteArray,
+        budget: DecompressionBudget = DecompressionBudget(MAX_TOTAL_DECOMPRESSED_BYTES),
+        maxDataRows: Int = MAX_ROWS
+    ): ParsedXlsxTable {
         var sharedStringsBytes: ByteArray? = null
         var workbookBytes: ByteArray? = null
         var workbookRelsBytes: ByteArray? = null
@@ -777,12 +791,14 @@ object OfficialBillImporter {
         sheetBytes: ByteArray,
         sharedStrings: List<String>,
         maxDataRows: Int = MAX_ROWS
-    ): List<List<String>> {
+    ): ParsedXlsxTable {
         val hardTableLimit = maxDataRows + MAX_HEADER_PREAMBLE_ROWS
         val rows = ArrayList<List<String>>()
+        val numericColsByRow = ArrayList<Set<Int>>()
         parseXmlSafely(sheetBytes, object : SafeXmlHandler() {
             private var inRow = false
             private var currentRow = ArrayList<String>()
+            private var currentNumericCols = HashSet<Int>()
             private var nextColIdx = 0
             private var curColIdx = 0
             private var cellType = ""
@@ -798,6 +814,7 @@ object OfficialBillImporter {
                     "row" -> {
                         inRow = true
                         currentRow = ArrayList()
+                        currentNumericCols = HashSet()
                         nextColIdx = 0
                     }
                     "c" -> if (inRow) {
@@ -837,8 +854,12 @@ object OfficialBillImporter {
                             "inlineStr" -> isBuf.toString()
                             else -> vBuf.toString()
                         }
+                        val cleaned = cleanCellValue(rawVal)
                         while (currentRow.size <= curColIdx) currentRow.add("")
-                        currentRow[curColIdx] = cleanCellValue(rawVal)
+                        currentRow[curColIdx] = cleaned
+                        if ((cellType.isEmpty() || cellType == "n") && cleaned.isNotEmpty()) {
+                            currentNumericCols.add(curColIdx)
+                        }
                         nextColIdx = curColIdx + 1
                     }
                     "row" -> if (inRow) {
@@ -851,12 +872,13 @@ object OfficialBillImporter {
                                 throw RowLimitSaxAbort(maxDataRows)
                             }
                             rows.add(currentRow)
+                            numericColsByRow.add(currentNumericCols)
                         }
                     }
                 }
             }
         })
-        return rows
+        return ParsedXlsxTable(rows, numericColsByRow)
     }
 
     internal fun columnRefToIndex(cellRef: String): Int? {
@@ -940,48 +962,73 @@ object OfficialBillImporter {
         }
     }
 
+    private val SUMMARY_FOOTER_REGEX = Regex(
+        """^(?:---.*|特别提示.*|导出时间.*|共\s*\d+\s*笔.*|(?:合计|总计)[：:\s].*|合计|总计)$"""
+    )
+
     internal fun parseTableRows(
         rows: List<List<String>>,
         zoneId: ZoneId = ZoneId.systemDefault(),
         profile: UserProfile = UserProfile(),
-        maxDataRows: Int = MAX_ROWS
+        maxDataRows: Int = MAX_ROWS,
+        numericColsByRow: List<Set<Int>>? = null
     ): ParsedBillDocument {
         val (headerRowIndex, platform, colMap) = detectHeader(rows)
             ?: throw BillImportException("未能识别微信或支付宝官方账单表头，请确认导入的是官方导出的原始账单文件")
 
         val rawRows = ArrayList<RawExtractedRow>()
         var skippedNonCompleted = 0
+        var skippedMalformed = 0
         var dataRowCount = 0
 
         for (rIdx in (headerRowIndex + 1) until rows.size) {
             val row = rows[rIdx]
-            if (row.isEmpty()) continue
-            val firstCell = row.firstOrNull().orEmpty()
-            if (firstCell.startsWith("---") || firstCell.startsWith("特别提示") || firstCell.startsWith("导出时间")) {
-                continue
-            }
+            if (row.isEmpty() || row.all { it.isBlank() }) continue
+            val firstCell = row.firstOrNull().orEmpty().trim()
+            val numericCols = numericColsByRow?.getOrNull(rIdx)
 
-            fun col(vararg names: String): String {
+            fun colWithIndex(vararg names: String): Pair<String, Int> {
                 for (name in names) {
                     val idx = colMap[name] ?: continue
                     if (idx in row.indices) {
                         val v = cleanCellValue(row[idx])
-                        if (v.isNotEmpty()) return v
+                        if (v.isNotEmpty()) return v to idx
                     }
                 }
-                return ""
+                return "" to -1
             }
 
-            val timeRaw = col("交易时间", "交易创建时间", "付款时间")
-            val occurredAtMs = parseBillTimestampMs(timeRaw, zoneId) ?: continue
+            fun col(vararg names: String): String = colWithIndex(*names).first
+
+            val (timeRaw, _) = colWithIndex("交易时间", "交易创建时间", "付款时间")
+            val (amountRaw, amountColIdx) = colWithIndex("金额(元)", "金额（元）", "金额")
+            val occurredAtMs = parseBillTimestampMs(timeRaw, zoneId)
+            if (occurredAtMs == null) {
+                val isStructuredFooter = timeRaw.isEmpty() && SUMMARY_FOOTER_REGEX.matches(firstCell)
+                val isLeadingNotice = firstCell.startsWith("---") ||
+                    firstCell.startsWith("特别提示") ||
+                    firstCell.startsWith("导出时间")
+                if (!isStructuredFooter && !isLeadingNotice && (timeRaw.isNotEmpty() || amountRaw.isNotEmpty())) {
+                    skippedMalformed++
+                }
+                continue
+            }
 
             dataRowCount++
             if (dataRowCount > maxDataRows) {
                 throw BillImportException("账单有效明细行数超过单次安全上限（${maxDataRows} 行），为防漏导已中止导入；请按时间段拆分导出后再试")
             }
 
-            val amountRaw = col("金额(元)", "金额（元）", "金额")
-            val amountMinor = parseBillAmountMinor(amountRaw) ?: continue
+            val isNumericXlsxAmount = amountColIdx >= 0 && numericCols?.contains(amountColIdx) == true
+            val amountMinor = if (isNumericXlsxAmount) {
+                parseNumericXlsxAmountMinor(amountRaw)
+            } else {
+                parseBillAmountMinor(amountRaw)
+            }
+            if (amountMinor == null) {
+                skippedMalformed++
+                continue
+            }
             if (amountMinor <= 0L) {
                 skippedNonCompleted++
                 continue
@@ -1105,7 +1152,8 @@ object OfficialBillImporter {
         return ParsedBillDocument(
             platform = platform,
             rows = parsed,
-            skippedNonCompletedCount = skippedNonCompleted
+            skippedNonCompletedCount = skippedNonCompleted,
+            skippedMalformedCount = skippedMalformed
         )
     }
 
@@ -1157,16 +1205,32 @@ object OfficialBillImporter {
         return null
     }
 
+    private val STRICT_BILL_AMOUNT_REGEX = Regex(
+        """^(?:(?:[+-]\s*)?(?:(?:¥|￥|CNY|RMB)\s*)?|(?:(?:¥|￥|CNY|RMB)\s*)(?:[+-]\s*))(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?:\s*元)?$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val NUMERIC_XLSX_AMOUNT_REGEX = Regex(
+        """^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d{1,3})?$"""
+    )
+
+    internal fun parseNumericXlsxAmountMinor(raw: String): Long? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 32) return null
+        if (!NUMERIC_XLSX_AMOUNT_REGEX.matches(trimmed)) return null
+        val bd = runCatching { java.math.BigDecimal(trimmed) }.getOrNull() ?: return null
+        val absBd = bd.abs()
+        if (absBd.scale() > 30 || absBd.scale() < -20) return null
+        return MoneyMath.parseDecimalToMinor(absBd.toPlainString(), 2)
+    }
+
     internal fun parseBillAmountMinor(raw: String): Long? {
-        val cleaned = raw.trim()
-            .replace("¥", "")
-            .replace("￥", "")
-            .replace("元", "")
-            .replace(",", "")
-            .replace("+", "")
-            .replace("-", "")
-            .trim()
-        return MoneyMath.parseDecimalToMinor(cleaned, 2)
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val m = STRICT_BILL_AMOUNT_REGEX.matchEntire(trimmed) ?: return null
+        val intPart = m.groupValues[1].replace(",", "")
+        val fracPart = m.groupValues[2]
+        val normalized = if (fracPart.isEmpty()) intPart else "$intPart.$fracPart"
+        return MoneyMath.parseDecimalToMinor(normalized, 2)
     }
 
     private fun resolveDirectionAndReview(

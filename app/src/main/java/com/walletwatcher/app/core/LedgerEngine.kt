@@ -27,7 +27,8 @@ class LedgerEngine(
     var dedupWindowMs: Long = 10_000L,
     var mirrorWindowMs: Long = 180_000L,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
-    private val parse: (AiConfig, UserProfile, MergedPayload) -> AiParseResult = AiClient::parse
+    private val parse: (AiConfig, UserProfile, MergedPayload) -> AiParseResult = AiClient::parse,
+    private val forceLocalOnly: Boolean = false
 ) {
     private sealed class DeferredEvent {
         data class Notif(val raw: RawNotification) : DeferredEvent()
@@ -57,8 +58,11 @@ class LedgerEngine(
     var profile: UserProfile = store.loadProfile()
         private set
 
+    private fun effectiveAiConfig(config: AiConfig): AiConfig =
+        if (forceLocalOnly) config.copy(mode = AiConfig.MODE_LOCAL) else config
+
     @Volatile
-    var aiConfig: AiConfig = store.loadAiConfig()
+    var aiConfig: AiConfig = effectiveAiConfig(store.loadAiConfig())
         private set
 
     fun addOnChangeListener(listener: () -> Unit) {
@@ -83,9 +87,10 @@ class LedgerEngine(
     }
 
     fun updateAiConfig(newConfig: AiConfig, persistConfig: AiConfig = newConfig) {
-        aiConfig = newConfig
+        val applied = effectiveAiConfig(newConfig)
+        aiConfig = applied
         store.saveAiConfig(persistConfig)
-        store.addLog("CONFIG", "AI 引擎已更新为：${newConfig.displayLabel}")
+        store.addLog("CONFIG", "AI 引擎已更新为：${applied.displayLabel}")
         notifyChanged()
     }
 
@@ -110,7 +115,7 @@ class LedgerEngine(
                         delivered.clear()
                     }
                     profile = store.loadProfile()
-                    aiConfig = store.loadAiConfig()
+                    aiConfig = effectiveAiConfig(store.loadAiConfig())
                 } catch (t: Throwable) {
                     failure = t
                 } finally {
@@ -343,14 +348,11 @@ class LedgerEngine(
             }
             if (group.clues.any { it.raw.appPackage == otherPlatform }) return@filter false
 
-            // For BILL_DETAIL, require explicit same-platform or acquirer tag match on the buffer
-            if (capture.pageKind == ScreenPageKind.BILL_DETAIL) {
-                val channelMatches = group.clues.any { prior ->
-                    prior.raw.appPackage == capture.appPackage ||
-                        matchesPlatformAcquirer(capture.appPackage, "${prior.raw.title} ${prior.raw.content}")
-                }
-                if (!channelMatches) return@filter false
-            }
+            // Cross-app auto-merge redline: screen capture may only merge into a different app's buffer
+            // when they share a non-empty strong platform externalId; same-package merge remains allowed.
+            val samePackage = group.clues.any { it.raw.appPackage == capture.appPackage }
+            val sharedStrongId = !extId.isNullOrBlank() && group.clues.any { it.raw.externalId == extId }
+            if (!samePackage && !sharedStrongId) return@filter false
 
             if (group.clues.any { it.cardTail != null && clue.cardTail != null && it.cardTail != clue.cardTail }) {
                 return@filter false
@@ -511,17 +513,19 @@ class LedgerEngine(
             if (!dirMatches) return@filter false
 
             val existingSources = store.listSourcesForTransaction(tx.id)
-            // Strict channel match: must belong to same platform or explicitly match its acquirer tag
-            val acquirerMatches = when (capture.appPackage) {
-                ScreenBillParser.PKG_WECHAT -> tx.sanitizedText.contains("财付通") || tx.sanitizedText.contains("微信")
-                ScreenBillParser.PKG_ALIPAY -> tx.sanitizedText.contains("支付宝")
-                else -> false
+            val otherPlatform = if (capture.appPackage == ScreenBillParser.PKG_WECHAT) {
+                ScreenBillParser.PKG_ALIPAY
+            } else {
+                ScreenBillParser.PKG_WECHAT
             }
-            val channelMatches = capture.appName in tx.sourceChannels ||
-                tx.paymentMethod.contains(capture.appName) ||
-                existingSources.any { it.first.appPackage == capture.appPackage } ||
-                (tx.merchant == "未知商户" && acquirerMatches)
-            if (!channelMatches) return@filter false
+            if (existingSources.any { it.first.appPackage == otherPlatform }) return@filter false
+
+            // Cross-app auto-backfill redline: require same source package OR shared non-empty strong externalId.
+            // Legacy migrated rows with zero sources may still match strictly on exact same platform channel.
+            val samePackage = existingSources.any { it.first.appPackage == capture.appPackage } ||
+                (tx.legacyMissingSources && existingSources.isEmpty() && tx.sourceChannels == listOf(capture.appName))
+            val sharedStrongId = !extId.isNullOrBlank() && existingSources.any { it.first.externalId == extId }
+            if (!samePackage && !sharedStrongId) return@filter false
 
             // Never merge into a transaction that already holds a DIFFERENT genuine platform order ID
             if (!extId.isNullOrBlank()) {
@@ -1252,11 +1256,11 @@ class LedgerEngine(
                         weakCandidates.size == 1 -> {
                             val cand = weakCandidates.single()
                             suspectedDupTargetId = cand.id
-                            reviewReason = "官方账单导入：3分钟内存在 1 笔同额同渠道既有记录（${cand.merchant}），因既有记录缺少平台单号未自动合并；可一键合并回填或确认为独立消费。"
+                            reviewReason = "官方账单导入：3分钟内存在 1 笔同额同渠道既有记录（${cand.merchant}），因既有记录缺少平台单号未自动合并；可一键合并回填或确认为独立记录。"
                         }
                         weakCandidates.size > 1 -> {
                             suspectedDupTargetId = null
-                            reviewReason = "官方账单导入：3分钟内存在 ${weakCandidates.size} 笔同额同渠道既有记录，因缺少平台单号未自动合并；请核对是否为独立消费。"
+                            reviewReason = "官方账单导入：3分钟内存在 ${weakCandidates.size} 笔同额同渠道既有记录，因缺少平台单号未自动合并；请核对是否为独立记录。"
                         }
                         else -> {
                             suspectedDupTargetId = null
@@ -1289,11 +1293,12 @@ class LedgerEngine(
             skippedDuplicateCount = skippedDuplicate,
             skippedNonCompletedCount = doc.skippedNonCompletedCount,
             internalTransferCount = internalCount,
-            needsReviewCount = needsReview
+            needsReviewCount = needsReview,
+            skippedMalformedCount = doc.skippedMalformedCount
         )
         store.addLog(
             "BILL_IMPORT",
-            "${report.platformName}官方账单对账完成：新增 ${report.insertedCount}、待核对 ${report.needsReviewCount}、重复跳过 ${report.skippedDuplicateCount}、内部互转 ${report.internalTransferCount}、跳过非成交 ${report.skippedNonCompletedCount}"
+            "${report.platformName}官方账单对账完成：新增 ${report.insertedCount}、待核对 ${report.needsReviewCount}、重复跳过 ${report.skippedDuplicateCount}、内部互转 ${report.internalTransferCount}、跳过非成交 ${report.skippedNonCompletedCount}、格式异常 ${report.skippedMalformedCount}"
         )
         if (inserted > 0 || backfilled > 0) {
             notifyChanged()
@@ -1318,7 +1323,9 @@ class LedgerEngine(
         val res = store.runInTransaction {
             val billTx = store.getTransaction(billTxId) ?: return@runInTransaction null
             val targetTx = store.getTransaction(targetTxId) ?: return@runInTransaction null
-            if (billTx.status == TxStatus.REVERTED || targetTx.status == TxStatus.REVERTED) {
+            if (billTx.status == TxStatus.REVERTED ||
+                (targetTx.status != TxStatus.RECORDED && targetTx.status != TxStatus.NEEDS_REVIEW)
+            ) {
                 return@runInTransaction null
             }
             if (billTx.amountMinor != targetTx.amountMinor || billTx.currency != targetTx.currency) {
@@ -1491,7 +1498,7 @@ class LedgerEngine(
         val tx = store.getTransaction(txId) ?: return null
         if (tx.status != TxStatus.NEEDS_REVIEW || tx.relatedTxId.isNullOrBlank()) return null
         val target = store.getTransaction(tx.relatedTxId) ?: return null
-        if (target.id == tx.id || target.status == TxStatus.REVERTED) return null
+        if (target.id == tx.id || (target.status != TxStatus.RECORDED && target.status != TxStatus.NEEDS_REVIEW)) return null
         if (tx.currency != target.currency) return null
 
         val compatibleDir = tx.direction == target.direction ||
@@ -1555,7 +1562,7 @@ class LedgerEngine(
             if (splitTx.status != TxStatus.NEEDS_REVIEW || splitTx.relatedTxId != targetTx.id) {
                 return@runInTransaction null
             }
-            if (targetTx.status == TxStatus.REVERTED) return@runInTransaction null
+            if (targetTx.status != TxStatus.RECORDED && targetTx.status != TxStatus.NEEDS_REVIEW) return@runInTransaction null
             if (splitTx.direction != TxDirection.EXPENSE || targetTx.direction != TxDirection.EXPENSE) {
                 return@runInTransaction null
             }
@@ -1984,6 +1991,24 @@ class LedgerEngine(
         }
 
     /**
+     * Finds the latest undoable (non-UNDO) TransactionChange affecting [txId] where EVERY affected
+     * transaction is still at the exact post-operation revision (matching undoChange's atomic precondition).
+     * Scans full change history so unrelated changes on other transactions never hide a valid undo action.
+     */
+    fun findLatestUndoableChangeForTransaction(txId: String): TransactionChange? {
+        val changes = store.listChanges(Int.MAX_VALUE)
+        for (ch in changes) {
+            if (txId !in ch.affectedTxIds) continue
+            if (ch.opType == ChangeOpType.UNDO) return null
+            val allMatch = ch.afterRevisions.isNotEmpty() && ch.afterRevisions.all { (affectedId, expectedRev) ->
+                store.getTransaction(affectedId)?.revision == expectedRev
+            }
+            return if (allMatch) ch else null
+        }
+        return null
+    }
+
+    /**
      * Transactionally undoes a prior operation ONLY if every affected transaction is still at the exact
      * post-operation revision (prevents stale undo buttons from clobbering newer user edits).
      */
@@ -2195,7 +2220,12 @@ class LedgerEngine(
 
     fun exportSanitizedDebugSamples(limit: Int = 40): String {
         return store.listTransactions(limit).joinToString("\n", prefix = "脱敏交易诊断（仅类型、状态、币种及合并数）\n") {
-            "${it.direction.name} ${it.status.name} ${it.currency} 合并通知=${it.mergedNotifications}"
+            DiagnosticLogBuffer.formatSanitizedTxLine(
+                direction = it.direction,
+                status = it.status,
+                currency = it.currency,
+                mergedNotifications = it.mergedNotifications
+            )
         }
     }
 
@@ -2225,7 +2255,7 @@ class LedgerEngine(
     }
 
     private fun finalizePayload(payload: MergedPayload): List<Transaction> {
-        val ai = parse(aiConfig, profile, payload)
+        val ai = parse(effectiveAiConfig(aiConfig), profile, payload)
         return synchronized(finalizeLock) {
             commitParsedTransactions(payload, ai)
         }
@@ -2365,7 +2395,7 @@ class LedgerEngine(
             if (reviewCand != null) {
                 status = TxStatus.NEEDS_REVIEW
                 relatedTxId = reviewCand.id
-                reasoning = "$reasoning [2分钟内存在同额跨渠道记录，已保留独立账单并标记待核对，可在详情页一键合并或保留为独立消费]"
+                reasoning = "$reasoning [2分钟内存在同额跨渠道记录，已保留独立账单并标记待核对，可在详情页一键合并或保留为独立记录]"
                 store.addLog("CROSS_CHANNEL_REVIEW", "2分钟内存在同额跨渠道候选，已保留独立账单待核对")
             }
         }

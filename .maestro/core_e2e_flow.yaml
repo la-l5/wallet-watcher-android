@@ -1,5 +1,7 @@
 appId: com.walletwatcher.app.debug
 ---
+# Caller MUST pass -e EXPECTED_APP_LINE_REGEX="app=0\.2\.0-beta\.8-debug\(9\)" (regex-escaped)
+# so stale APKs fail deterministically.
 - launchApp:
     clearState: true
     permissions:
@@ -13,14 +15,16 @@ appId: com.walletwatcher.app.debug
 - assertVisible: "导入账单"
 - assertVisible: "导出CSV"
 
-# 2. Trigger built-in self-test transaction and verify ledger ingestion
+# 2. Trigger built-in self-test transaction and verify exact ledger counts
+#    (2 cross-channel ¥12.00 entries without shared strong ID -> 1 RECORDED + 1 NEEDS_REVIEW; 2 ignored)
 - tapOn: "发测试单"
 - extendedWaitUntil:
-    visible:
-      text: "主账本\\([1-9]\\d*\\)"
+    visible: "主账本(2)"
     timeout: 15000
+- assertVisible: "待核对(1)"
+- assertVisible: "内部/忽略(2)"
 
-# 3. Open transaction detail, mark as ignored, verify in Ignored tab
+# 3. Open transaction detail, mark as ignored, verify exact count shift
 - tapOn:
     id: "com.walletwatcher.app.debug:id/tvTitle"
     index: 0
@@ -32,9 +36,9 @@ appId: com.walletwatcher.app.debug
     direction: DOWN
 - tapOn: "标为误记/移出"
 - extendedWaitUntil:
-    visible:
-      text: "内部/忽略\\([1-9]\\d*\\)"
+    visible: "内部/忽略(3)"
     timeout: 5000
+- assertVisible: "主账本(1)"
 
 # 4. Switch to Ignored tab, open an ignored record, and restore it back to Main Ledger
 - tapOn:
@@ -46,15 +50,15 @@ appId: com.walletwatcher.app.debug
     visible: "关闭"
     timeout: 5000
 - scrollUntilVisible:
-    element: "捞回为真实支出"
+    element: "恢复为支出"
     direction: DOWN
-- tapOn: "捞回为真实支出"
+- tapOn: "恢复为支出"
 - extendedWaitUntil:
-    visible:
-      text: "主账本\\([1-9]\\d*\\)"
+    visible: "主账本(2)"
     timeout: 5000
+- assertVisible: "内部/忽略(2)"
 
-# 5. Open Diagnostic Log tab, preview sanitized diagnostic bundle, and copy
+# 5. Open Diagnostic Log tab, preview sanitized diagnostic bundle, verify parameterized app= version line, and copy
 - tapOn:
     id: "com.walletwatcher.app.debug:id/tabLogs"
 - assertVisible: "预览/导出诊断包"
@@ -63,10 +67,10 @@ appId: com.walletwatcher.app.debug
     visible: "脱敏诊断包预览（导出前核对）"
     timeout: 5000
 - assertVisible:
-    text: ".*0\\.2\\.0-beta\\.7.*"
+    text: ".*${EXPECTED_APP_LINE_REGEX}.*"
 - tapOn: "一键复制"
 
-# 6. Return to main ledger tab and verify CSV / OCR quick buttons stay responsive
+# 6. Return to main ledger tab and verify CSV / OCR quick buttons stay visible
 - tapOn:
     id: "com.walletwatcher.app.debug:id/tabLedger"
 - assertVisible: "导出CSV"

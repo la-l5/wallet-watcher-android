@@ -323,7 +323,7 @@
                 android:layout_height="38dp"
                 android:layout_marginEnd="6dp"
                 android:layout_weight="1"
-                android:text="捞回为真实支出"
+                android:text="恢复为支出"
                 android:textSize="12sp" />
 
             <Button
@@ -332,7 +332,7 @@
                 android:layout_width="0dp"
                 android:layout_height="38dp"
                 android:layout_weight="1"
-                android:text="捞回为真实收入"
+                android:text="恢复为收入"
                 android:textSize="12sp" />
         </LinearLayout>
 

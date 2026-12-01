@@ -81,13 +81,13 @@ class WalletApp : Application() {
         val db = LedgerDatabase(this)
         engine = LedgerEngine(
             store = db,
-            isNetworkAvailable = { checkNetworkAvailable() },
+            isNetworkAvailable = { false },
             dedupWindowMs = 10_000L,
-            mirrorWindowMs = 180_000L
+            mirrorWindowMs = 180_000L,
+            forceLocalOnly = true
         )
         backupManager = BackupManager(engine)
         startBufferFlusher()
-        registerNetworkRecoveryCallback()
     }
 
     fun checkNetworkAvailable(): Boolean {

@@ -96,6 +96,27 @@ object BackupCodec {
         return out.toByteArray()
     }
 
+    fun readBoundedBytes(input: java.io.InputStream, maxBytes: Int = MAX_CONTAINER_BYTES): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                val label = if (maxBytes >= 1024 * 1024 && maxBytes % (1024 * 1024) == 0) {
+                    "${maxBytes / (1024 * 1024)}MB"
+                } else {
+                    "${maxBytes}B"
+                }
+                throw BackupException("备份文件超过安全体积上限（$label）")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     fun decryptSnapshot(containerBytes: ByteArray, password: CharArray): BackupSnapshot {
         if (password.isEmpty()) throw BackupException("恢复密码不能为空")
         if (containerBytes.isEmpty()) throw BackupException("备份文件为空")

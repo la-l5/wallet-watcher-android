@@ -100,8 +100,7 @@ class DiagnosticLogBuffer(
         }
 
         val safeTxLines = txSamples.lineSequence()
-            .map { it.trim() }
-            .filter { SAFE_TX_SAMPLE_LINE_REGEX.matches(it) }
+            .mapNotNull { reprojectSanitizedTxLine(it.trim()) }
             .take(40)
             .toList()
 
@@ -148,10 +147,47 @@ class DiagnosticLogBuffer(
     }
 
     companion object {
-        private val SAFE_CURRENCY_REGEX = Regex("""^[A-Z]{3}$""")
-        private val SAFE_TX_SAMPLE_LINE_REGEX = Regex(
-            """^(EXPENSE|INCOME|REFUND|INTERNAL_TRANSFER|REIMBURSEMENT_OFFSET|IGNORED) (RECORDED|NEEDS_REVIEW|IGNORED|REVERTED) [A-Z]{3} 合并通知=\d+$"""
+        const val MAX_MERGED_COUNT_BOUND = 99
+        private val ALLOWED_CURRENCIES = setOf(
+            "CNY", "USD", "HKD", "EUR", "JPY", "GBP", "MOP", "TWD", "SGD", "AUD", "CAD", "KRW", "OTHER"
         )
+        private val SAFE_TX_SAMPLE_LINE_REGEX = Regex(
+            """^(EXPENSE|INCOME|REFUND|INTERNAL_TRANSFER|REIMBURSEMENT_OFFSET|IGNORED) (RECORDED|NEEDS_REVIEW|IGNORED|REVERTED) ([A-Za-z0-9_]{1,16}) 合并通知=(-?\d+)$"""
+        )
+
+        fun projectCurrency(raw: String?): String {
+            val up = raw.orEmpty().trim().uppercase(Locale.US)
+            return if (up in ALLOWED_CURRENCIES) up else "OTHER"
+        }
+
+        fun projectMergedCount(raw: Int): Int = raw.coerceIn(0, MAX_MERGED_COUNT_BOUND)
+
+        fun formatSanitizedTxLine(
+            direction: TxDirection,
+            status: TxStatus,
+            currency: String,
+            mergedNotifications: Int
+        ): String {
+            val safeDir = direction.name.takeIf { it in ALLOWED_DIRECTIONS } ?: "UNKNOWN"
+            val safeStatus = status.name.takeIf { it in ALLOWED_STATUSES } ?: "RECORDED"
+            val safeCur = projectCurrency(currency)
+            val safeCount = projectMergedCount(mergedNotifications)
+            return "$safeDir $safeStatus $safeCur 合并通知=$safeCount"
+        }
+
+        internal fun reprojectSanitizedTxLine(line: String): String? {
+            val m = SAFE_TX_SAMPLE_LINE_REGEX.matchEntire(line) ?: return null
+            val dir = m.groupValues[1]
+            val status = m.groupValues[2]
+            val cur = projectCurrency(m.groupValues[3])
+            val rawCountStr = m.groupValues[4]
+            val boundedCount = when {
+                rawCountStr.startsWith("-") -> 0
+                rawCountStr.length > 4 -> MAX_MERGED_COUNT_BOUND
+                else -> (rawCountStr.toIntOrNull() ?: 0).coerceIn(0, MAX_MERGED_COUNT_BOUND)
+            }
+            return "$dir $status $cur 合并通知=$boundedCount"
+        }
 
         private val ALLOWED_CATEGORIES = setOf("INTENT", "OCR", "USER_OP", "LEDGER", "SYSTEM")
         private val ALLOWED_ACTIONS = setOf(
@@ -290,7 +326,7 @@ class DiagnosticLogBuffer(
                 "sniffKind" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_SNIFF_KINDS } ?: "UNSUPPORTED"
                 "direction" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_DIRECTIONS } ?: "UNKNOWN"
                 "status" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_STATUSES } ?: "RECORDED"
-                "currency" -> raw.uppercase(Locale.US).takeIf { SAFE_CURRENCY_REGEX.matches(it) } ?: "OTHER"
+                "currency" -> projectCurrency(raw)
                 "channelRole" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_CHANNEL_ROLES } ?: "OTHER"
                 "opType" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_OP_TYPES } ?: "OTHER_OP"
                 "outcome" -> projectOutcome(raw)
