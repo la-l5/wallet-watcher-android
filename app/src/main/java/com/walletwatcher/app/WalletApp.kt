@@ -12,6 +12,8 @@ import android.os.PowerManager
 import com.walletwatcher.app.core.BackupManager
 import com.walletwatcher.app.core.LedgerDatabase
 import com.walletwatcher.app.core.LedgerEngine
+import com.walletwatcher.app.ocr.OcrAssetProvider
+import com.walletwatcher.app.ocr.OfflineOcrEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +28,14 @@ class WalletApp : Application() {
 
     lateinit var backupManager: BackupManager
         private set
+
+    val ocrEngine: OfflineOcrEngine by lazy {
+        OfflineOcrEngine(
+            assetProvider = OcrAssetProvider { assetName ->
+                assets.open(assetName).use { it.readBytes() }
+            }
+        )
+    }
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 

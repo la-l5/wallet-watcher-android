@@ -33,7 +33,8 @@ data class ScreenProcessOutcome(
     val windowClassBucket: String,
     val visitedNodes: Int,
     val textCount: Int,
-    val elapsedMs: Long
+    val elapsedMs: Long,
+    val observedActiveWindowId: Int = -1
 )
 
 internal data class TrailingScanToken(
@@ -41,7 +42,8 @@ internal data class TrailingScanToken(
     val expectedWindowId: Int,
     val expectedSessionId: Long,
     val eventSeq: Long = 0L,
-    val expectedBindGen: Long = 0L
+    val expectedBindGen: Long = 0L,
+    val allowMismatchRebind: Boolean = true
 )
 
 /**
@@ -326,11 +328,19 @@ class WalletAccessibilityService : AccessibilityService() {
         val submitted = runCatching {
             scanExecutor.execute {
                 var shouldScheduleSettle = false
+                var mismatchRebindToken: TrailingScanToken? = null
                 try {
                     val outcome = scanLiveWindowWorker(token = token, isTrailing = isTrailing)
+                    if (!isTrailing && outcome.stage == "window_id_mismatch") {
+                        mismatchRebindToken = buildMismatchRebindToken(
+                            staleToken = token,
+                            observedActiveWindowId = outcome.observedActiveWindowId
+                        )
+                    }
                     shouldScheduleSettle = scheduleSettleOnMiss &&
                         token.expectedWindowId != -1 &&
                         !outcome.accepted &&
+                        outcome.stage != "window_id_mismatch" &&
                         outcome.stage != "blocked_window_class" &&
                         outcome.stage != "password_field" &&
                         outcome.stage != "stale_session" &&
@@ -339,7 +349,11 @@ class WalletAccessibilityService : AccessibilityService() {
                 } finally {
                     scanInFlight.set(false)
                 }
-                if (shouldScheduleSettle) {
+                if (mismatchRebindToken != null) {
+                    // Old mismatched request is discarded; schedule one fresh request bound to the active windowId
+                    // without inheriting any stale window class or whitelist decision.
+                    scheduleTrailingScanOnMain(delayMs = MISMATCH_REBIND_DELAY_MS, token = mismatchRebindToken)
+                } else if (shouldScheduleSettle) {
                     // Routed back to main thread and ordered atomically under scheduleLock so an older scan
                     // can NEVER cancel or replace a newer window/event's scheduled rescan.
                     scheduleTrailingScanOnMain(delayMs = SETTLE_RESCAN_DELAY_MS, token = token)
@@ -555,13 +569,19 @@ class WalletAccessibilityService : AccessibilityService() {
             )
         }
         if (token.expectedWindowId != -1 && (rootNode.windowId == -1 || rootNode.windowId != token.expectedWindowId)) {
+            val samePkgActiveWinId = if (rootNode.packageName == token.pkg && rootNode.windowId != -1) {
+                rootNode.windowId
+            } else {
+                -1
+            }
             return ScreenProcessOutcome(
                 accepted = false,
                 stage = "window_id_mismatch",
                 windowClassBucket = "None",
                 visitedNodes = 0,
                 textCount = 0,
-                elapsedMs = 0L
+                elapsedMs = 0L,
+                observedActiveWindowId = samePkgActiveWinId
             )
         }
         return processRootNodeDetailed(
@@ -880,6 +900,26 @@ class WalletAccessibilityService : AccessibilityService() {
         return launched
     }
 
+    internal fun buildMismatchRebindToken(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int
+    ): TrailingScanToken? {
+        if (!staleToken.allowMismatchRebind) return null
+        if (observedActiveWindowId == -1 || observedActiveWindowId == staleToken.expectedWindowId) return null
+        if (!isBindGenerationActive(staleToken.expectedBindGen)) return null
+        if (currentSessionId() != staleToken.expectedSessionId) return null
+        // Preserve the original causal eventSeq so scheduleTrailingScanOnMain's atomic check under
+        // scheduleLock rejects this derived rebind whenever a newer real event has already arrived.
+        return TrailingScanToken(
+            pkg = staleToken.pkg,
+            expectedWindowId = observedActiveWindowId,
+            expectedSessionId = staleToken.expectedSessionId,
+            eventSeq = staleToken.eventSeq,
+            expectedBindGen = staleToken.expectedBindGen,
+            allowMismatchRebind = false
+        )
+    }
+
     private fun isTransientWidgetClass(cls: String): Boolean {
         return cls.startsWith("android.widget.") ||
             cls.startsWith("android.view.") ||
@@ -915,6 +955,7 @@ class WalletAccessibilityService : AccessibilityService() {
     companion object {
         private const val CONTENT_SCAN_THROTTLE_MS = 250L
         private const val STATE_SCAN_MIN_INTERVAL_MS = 120L
+        private const val MISMATCH_REBIND_DELAY_MS = 120L
         private const val SETTLE_RESCAN_DELAY_MS = 350L
         internal const val GLOBAL_DIAG_LOG_INTERVAL_MS = 10_000L
         internal const val PER_KEY_DIAG_LOG_INTERVAL_MS = 30_000L

@@ -21,7 +21,11 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +33,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -47,7 +53,10 @@ import com.walletwatcher.app.core.BillImportReport
 import com.walletwatcher.app.core.BillPasswordRequiredException
 import com.walletwatcher.app.core.BillWrongPasswordException
 import com.walletwatcher.app.core.EditTransactionResult
+import com.walletwatcher.app.core.ExternalIntentGuard
+import com.walletwatcher.app.core.ExternalPayloadKind
 import com.walletwatcher.app.core.LedgerCsvExporter
+import com.walletwatcher.app.core.LedgerEngine
 import com.walletwatcher.app.core.MoneyMath
 import com.walletwatcher.app.core.OfficialBillImporter
 import com.walletwatcher.app.core.RawNotification
@@ -63,6 +72,12 @@ import com.walletwatcher.app.core.TxStatus
 import com.walletwatcher.app.core.UpdateCheckResult
 import com.walletwatcher.app.core.UserProfile
 import com.walletwatcher.app.core.VerifiedApkArchive
+import com.walletwatcher.app.ocr.OcrBillCandidate
+import com.walletwatcher.app.ocr.OcrBillCandidateParser
+import com.walletwatcher.app.ocr.OcrBillParseOutcome
+import com.walletwatcher.app.ocr.OcrBitmapLoader
+import com.walletwatcher.app.ocr.OcrBudgetConfig
+import com.walletwatcher.app.ocr.OcrEngineException
 import com.walletwatcher.app.service.WalletNotificationListenerService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +88,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -96,13 +112,20 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabLedger: Button
     private lateinit var tabIgnored: Button
     private lateinit var tabLogs: Button
+    private lateinit var ledgerToolbarScroll: HorizontalScrollView
     private lateinit var ledgerToolbar: LinearLayout
     private lateinit var btnFilterAll: Button
     private lateinit var btnFilterNeedsReview: Button
+    private lateinit var btnQuickOcrImport: Button
     private lateinit var btnQuickImportBill: Button
+    private lateinit var btnQuickExportCsv: Button
     private lateinit var logToolbar: LinearLayout
     private lateinit var recyclerView: RecyclerView
     private lateinit var adapter: TransactionAdapter
+
+    private var ocrJob: kotlinx.coroutines.Job? = null
+    private val ocrBatchBusy = AtomicBoolean(false)
+    private val externalBillIntakeBusy = AtomicBoolean(false)
 
     private var activePipelineRefresher: (() -> Unit)? = null
 
@@ -209,6 +232,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val pickOcrImagesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        val capped = uris.distinct().take(OcrBudgetConfig.MAX_BATCH_IMAGES)
+        if (uris.size > OcrBudgetConfig.MAX_BATCH_IMAGES) {
+            Toast.makeText(
+                this,
+                "单次最多识别 ${OcrBudgetConfig.MAX_BATCH_IMAGES} 张截图，已截取前 ${OcrBudgetConfig.MAX_BATCH_IMAGES} 张",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        startManualOcrBatch(capped)
+    }
+
     private val exportCsvLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
@@ -257,11 +295,21 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         bindViews()
+        setupWindowInsets()
         setupListeners()
         requestPostNotificationIfNeeded()
         app.engine.addOnChangeListener(engineListener)
         app.addServiceStateListener(serviceStateListener)
         refreshUi()
+        if (savedInstanceState == null) {
+            handleExternalIntakeIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleExternalIntakeIntent(intent)
     }
 
     override fun onResume() {
@@ -284,6 +332,7 @@ class MainActivity : AppCompatActivity() {
         activePipelineRefresher = null
         refreshJob?.cancel()
         updateJob?.cancel()
+        ocrJob?.cancel()
         pendingInstallArchive = null
         screenJob.cancel()
         pendingBackupPassword?.fill('\u0000')
@@ -305,10 +354,13 @@ class MainActivity : AppCompatActivity() {
         tabLedger = findViewById(R.id.tabLedger)
         tabIgnored = findViewById(R.id.tabIgnored)
         tabLogs = findViewById(R.id.tabLogs)
+        ledgerToolbarScroll = findViewById(R.id.ledgerToolbarScroll)
         ledgerToolbar = findViewById(R.id.ledgerToolbar)
         btnFilterAll = findViewById(R.id.btnFilterAll)
         btnFilterNeedsReview = findViewById(R.id.btnFilterNeedsReview)
+        btnQuickOcrImport = findViewById(R.id.btnQuickOcrImport)
         btnQuickImportBill = findViewById(R.id.btnQuickImportBill)
+        btnQuickExportCsv = findViewById(R.id.btnQuickExportCsv)
         logToolbar = findViewById(R.id.logToolbar)
         recyclerView = findViewById(R.id.recyclerView)
 
@@ -358,8 +410,15 @@ class MainActivity : AppCompatActivity() {
                 refreshUi()
             }
         }
+        btnQuickOcrImport.setOnClickListener {
+            pickOcrImagesLauncher.launch(arrayOf("image/*"))
+        }
         btnQuickImportBill.setOnClickListener {
             launchOfficialBillPicker()
+        }
+        btnQuickExportCsv.setOnClickListener {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+            exportCsvLauncher.launch("wallet_watcher_ledger_$stamp.csv")
         }
 
         findViewById<Button>(R.id.btnCopySamples).setOnClickListener {
@@ -389,9 +448,45 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchTab(tab: Tab) {
         currentTab = tab
-        ledgerToolbar.visibility = if (tab == Tab.LEDGER) View.VISIBLE else View.GONE
+        ledgerToolbarScroll.visibility = if (tab == Tab.LEDGER) View.VISIBLE else View.GONE
         logToolbar.visibility = if (tab == Tab.LOGS) View.VISIBLE else View.GONE
         refreshUi()
+    }
+
+    private fun setupWindowInsets() {
+        val root = findViewById<View>(R.id.mainRoot)
+        val topHeader = findViewById<View>(R.id.topHeaderBar)
+        val rootBaseLeft = root.paddingLeft
+        val rootBaseRight = root.paddingRight
+        val headerBaseTop = topHeader.paddingTop
+        val listBaseBottom = recyclerView.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val sysBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            root.setPadding(
+                rootBaseLeft + sysBars.left,
+                root.paddingTop,
+                rootBaseRight + sysBars.right,
+                root.paddingBottom
+            )
+            topHeader.setPadding(
+                topHeader.paddingLeft,
+                headerBaseTop + sysBars.top,
+                topHeader.paddingRight,
+                topHeader.paddingBottom
+            )
+            recyclerView.setPadding(
+                recyclerView.paddingLeft,
+                recyclerView.paddingTop,
+                recyclerView.paddingRight,
+                listBaseBottom + maxOf(sysBars.bottom, imeBottom)
+            )
+            insets
+        }
+        ViewCompat.requestApplyInsets(root)
     }
 
     private var refreshJob: kotlinx.coroutines.Job? = null
@@ -1460,12 +1555,494 @@ class MainActivity : AppCompatActivity() {
                     onConfirm(chars)
                 }
             }
+            .setNeutralButton("粘贴密码", null)
             .setNegativeButton("取消") { _, _ ->
                 input.text?.clear()
             }
             .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                // Explicit user-triggered clipboard read only: plain text only, never URI/Intent, never background
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                val item = if (clip != null && clip.itemCount > 0) clip.getItemAt(0) else null
+                if (item == null || item.uri != null || item.intent != null) {
+                    Toast.makeText(this, "剪贴板中没有可用的纯文本密码", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val rawText = item.text?.toString()?.trim().orEmpty()
+                if (rawText.isBlank()) {
+                    Toast.makeText(this, "剪贴板中没有纯文本内容", Toast.LENGTH_SHORT).show()
+                } else {
+                    val clipped = rawText.take(32)
+                    input.setText(clipped)
+                    input.setSelection(clipped.length)
+                }
+            }
+        }
         dialog.setOnDismissListener {
             input.text?.clear()
+        }
+        dialog.show()
+    }
+
+    private fun handleExternalIntakeIntent(incoming: Intent?) {
+        val batch = ExternalIntentGuard.extractSafeBatch(incoming, packageName) ?: return
+        // Consume intent immediately so screen rotation / activity recreation never replays it
+        incoming?.action = Intent.ACTION_MAIN
+        incoming?.data = null
+        incoming?.clipData = null
+        incoming?.removeExtra(Intent.EXTRA_STREAM)
+
+        if (batch.uris.isEmpty()) {
+            Toast.makeText(this, "外部文件来源不受支持或无读取权限，已拦截", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (batch.truncatedCount > 0) {
+            Toast.makeText(
+                this,
+                "超出单次处理上限，已仅保留前 ${batch.uris.size} 项",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+
+        if (batch.kind == ExternalPayloadKind.IMAGE) {
+            startManualOcrBatch(batch.uris)
+            return
+        }
+
+        // Enforce single in-flight external bill intake BEFORE touching ContentResolver
+        if (!externalBillIntakeBusy.compareAndSet(false, true)) {
+            Toast.makeText(this, "正在处理上一份外部账单，请先完成或取消", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val targetUri = batch.uris.first()
+        screenScope.launch {
+            var handedOffToDialog = false
+            try {
+                // Query external provider metadata strictly off the main thread with a hard deadline
+                val displayName = ExternalIntentGuard.queryProviderWithTimeout(
+                    timeoutMs = 2_000L,
+                    fallback = "外部官方账单"
+                ) {
+                    queryDisplayName(targetUri)
+                }
+                val bytes = ExternalIntentGuard.readBoundedExternalBytes(
+                    resolver = contentResolver,
+                    uri = targetUri,
+                    maxBytes = ExternalIntentGuard.MAX_BILL_FILE_BYTES,
+                    timeoutMs = ExternalIntentGuard.DEFAULT_STREAM_READ_TIMEOUT_MS,
+                    isCancelled = { !isActive }
+                )
+                when (ExternalIntentGuard.sniffPayloadKind(bytes)) {
+                    ExternalPayloadKind.IMAGE -> {
+                        externalBillIntakeBusy.set(false)
+                        withContext(Dispatchers.Main) {
+                            if (!isDestroyed && !isFinishing) {
+                                startManualOcrBatch(listOf(targetUri))
+                            }
+                        }
+                    }
+                    ExternalPayloadKind.BILL_ARCHIVE_OR_TABLE -> {
+                        val formatLabel = ExternalIntentGuard.detectBillFormatLabel(bytes)
+                        handedOffToDialog = true
+                        withContext(Dispatchers.Main) {
+                            if (isDestroyed || isFinishing) {
+                                externalBillIntakeBusy.set(false)
+                            } else {
+                                showExternalBillConfirmDialog(
+                                    bytes = bytes,
+                                    displayName = displayName,
+                                    formatLabel = formatLabel
+                                )
+                            }
+                        }
+                    }
+                    ExternalPayloadKind.UNSUPPORTED -> {
+                        withContext(Dispatchers.Main) {
+                            if (!isDestroyed && !isFinishing) {
+                                Toast.makeText(this@MainActivity, "不支持的文件格式（仅支持账单 ZIP/XLSX/CSV 或静态图片）", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed && !isFinishing) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "读取外部文件失败：${e.message ?: "权限或格式受限"}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            } finally {
+                if (!handedOffToDialog) {
+                    externalBillIntakeBusy.set(false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Mandatory user confirmation gate for external ACTION_VIEW / ACTION_SEND bill files.
+     * Cancelling writes zero rows to the database; confirming runs official import exactly once.
+     */
+    private fun showExternalBillConfirmDialog(
+        bytes: ByteArray,
+        displayName: String,
+        formatLabel: String
+    ) {
+        val safeName = displayName.trim().ifBlank { "外部官方账单" }.take(64)
+        val sizeKb = ((bytes.size + 1023) / 1024).coerceAtLeast(1)
+        val confirmed = AtomicBoolean(false)
+        AlertDialog.Builder(this)
+            .setTitle("确认导入外部官方账单")
+            .setMessage(
+                "检测到外部传入的账单文件：\n\n" +
+                    "• 文件：$safeName\n" +
+                    "• 格式：$formatLabel\n" +
+                    "• 大小：约 $sizeKb KB\n\n" +
+                    "仅在本机离线解析与幂等对账，不会上传云端。确认后将导入账本；点击取消不会写入任何数据。"
+            )
+            .setPositiveButton("确认导入") { _, _ ->
+                if (!confirmed.compareAndSet(false, true)) return@setPositiveButton
+                screenScope.launch {
+                    try {
+                        runOfficialBillImport(bytes, safeName, password = null)
+                    } finally {
+                        externalBillIntakeBusy.set(false)
+                    }
+                }
+            }
+            .setNegativeButton("取消") { _, _ ->
+                externalBillIntakeBusy.set(false)
+                Toast.makeText(this, "已取消导入外部账单", Toast.LENGTH_SHORT).show()
+            }
+            .setOnCancelListener {
+                if (!confirmed.get()) {
+                    externalBillIntakeBusy.set(false)
+                    Toast.makeText(this, "已取消导入外部账单", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setCancelable(true)
+            .show()
+    }
+
+    private fun startManualOcrBatch(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        // Strictly bound in-flight OCR batches BEFORE opening/decoding any URI so rapid bursts never pile up
+        if (!ocrBatchBusy.compareAndSet(false, true)) {
+            Toast.makeText(this, "正在离线识图中，请先等待当前批次完成或取消", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle("正在纯离线识图…")
+            .setMessage("本机 ONNX 引擎正在识别第 1 / ${uris.size} 张截图（零联网、不落盘）")
+            .setCancelable(true)
+            .setNegativeButton("取消") { _, _ -> ocrJob?.cancel() }
+            .create()
+        progressDialog.setOnCancelListener { ocrJob?.cancel() }
+        progressDialog.show()
+
+        ocrJob = screenScope.launch {
+            val candidates = ArrayList<OcrBillCandidate>(uris.size)
+            val failedHints = ArrayList<String>()
+            try {
+                for ((idx, uri) in uris.withIndex()) {
+                    if (!isActive) break
+                    withContext(Dispatchers.Main) {
+                        if (!isDestroyed && !isFinishing && progressDialog.isShowing) {
+                            progressDialog.setMessage("本机 ONNX 引擎正在识别第 ${idx + 1} / ${uris.size} 张截图（零联网、不落盘）")
+                        }
+                    }
+                    try {
+                        val imageInput = OcrBitmapLoader.loadFromContentUri(
+                            resolver = contentResolver,
+                            uri = uri,
+                            timeoutMs = OcrBudgetConfig.STREAM_READ_TIMEOUT_MS,
+                            isCancelled = { !isActive }
+                        )
+                        val recognized = app.ocrEngine.recognize(
+                            image = imageInput,
+                            isCancelled = { !isActive }
+                        )
+                        when (val parsed = OcrBillCandidateParser.parse(recognized, System.currentTimeMillis())) {
+                            is OcrBillParseOutcome.Candidate -> candidates.add(parsed.candidate)
+                            is OcrBillParseOutcome.Rejected -> {
+                                app.engine.store.addLog("OCR_DIAG", "手动识图拦截：${parsed.diagCode.code}")
+                                failedHints.add("第 ${idx + 1} 张：${parsed.userHint}")
+                            }
+                        }
+                    } catch (e: OcrEngineException) {
+                        app.engine.store.addLog("OCR_DIAG", "手动识图失败：${e.diagCode.code}")
+                        failedHints.add("第 ${idx + 1} 张：无法解码或超出安全预算（${e.diagCode.code}）")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        app.engine.store.addLog("OCR_DIAG", "手动识图异常：ocr_inference_failed")
+                        failedHints.add("第 ${idx + 1} 张：识别失败")
+                    }
+                }
+            } finally {
+                ocrBatchBusy.set(false)
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed && !isFinishing) {
+                        runCatching { progressDialog.dismiss() }
+                    }
+                }
+            }
+
+            if (!isActive) return@launch
+            withContext(Dispatchers.Main) {
+                if (isDestroyed || isFinishing) return@withContext
+                if (candidates.isEmpty()) {
+                    val msg = if (failedHints.isNotEmpty()) failedHints.joinToString("\n") else "未识别到可确认的账单记录"
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("未生成账单候选")
+                        .setMessage(msg)
+                        .setPositiveButton("知道了", null)
+                        .show()
+                } else {
+                    showOcrCandidateQueue(candidates, 0, failedHints)
+                }
+            }
+        }
+    }
+
+    private fun showOcrCandidateQueue(
+        candidates: List<OcrBillCandidate>,
+        index: Int,
+        failedHints: List<String>
+    ) {
+        if (isDestroyed || isFinishing) return
+        if (index >= candidates.size) {
+            refreshUi()
+            if (failedHints.isNotEmpty()) {
+                Toast.makeText(this, "另 ${failedHints.size} 张截图未识别为账单", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        val cand = candidates[index]
+        screenScope.launch {
+            val conflict = app.engine.inspectOcrCandidate(cand)
+            withContext(Dispatchers.Main) {
+                if (!isDestroyed && !isFinishing) {
+                    showOcrCandidateConfirmDialog(
+                        candidate = cand,
+                        conflict = conflict,
+                        positionLabel = "${index + 1}/${candidates.size}",
+                        onDone = { showOcrCandidateQueue(candidates, index + 1, failedHints) }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun showOcrCandidateConfirmDialog(
+        candidate: OcrBillCandidate,
+        conflict: LedgerEngine.OcrConflictCheck,
+        positionLabel: String,
+        onDone: () -> Unit
+    ) {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (16 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad / 2, pad, pad / 2)
+        }
+
+        val infoTv = TextView(this).apply {
+            textSize = 12f
+            val dirLabel = when (candidate.direction) {
+                TxDirection.INCOME -> "收入 (+)"
+                TxDirection.REFUND -> "退款"
+                else -> "支出 (-)"
+            }
+            val timeStr = candidate.eventTimeMs?.let {
+                SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(it))
+            } ?: "未识别到精确时间（将使用当前时间）"
+            val warnLines = buildList {
+                if (conflict.strongIdExactMatchTxId != null) {
+                    add("⚠ 已存在同强单号/同收款时间记录，确认将自动幂等跳过。")
+                }
+                if (conflict.strongIdConflictTxId != null) {
+                    add("⚠ 强单号冲突：账本中同单号记录金额或方向不一致，禁止静默覆盖。")
+                }
+                if (conflict.strongIdIgnoredTxId != null) {
+                    add("⚠ 账本中已存在同强单号的「已忽略」记录，禁止静默重复入账。")
+                }
+                if (conflict.weakCandidates.isNotEmpty()) {
+                    add("ℹ 检测到 ${conflict.weakCandidates.size} 笔同额近时间既有账单，请在下方勾选具体合并目标，或选择「确认记一笔」。")
+                }
+                addAll(candidate.reviewReasons.map { "• $it" })
+            }
+            text = buildString {
+                appendLine("来源：${candidate.appName} · $dirLabel · 耗时 ${candidate.elapsedMs}ms")
+                appendLine("时间：$timeStr")
+                if (warnLines.isNotEmpty()) {
+                    appendLine()
+                    warnLines.forEach { appendLine(it) }
+                }
+            }.trimEnd()
+        }
+        container.addView(infoTv)
+
+        var selectedDirection = candidate.direction
+        val dirRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnDirOut = Button(this).apply { text = "支出" }
+        val btnDirIn = Button(this).apply { text = "收入" }
+        val btnDirRefund = Button(this).apply { text = "退款" }
+        fun refreshDirButtons() {
+            btnDirOut.alpha = if (selectedDirection == TxDirection.EXPENSE) 1.0f else 0.45f
+            btnDirIn.alpha = if (selectedDirection == TxDirection.INCOME) 1.0f else 0.45f
+            btnDirRefund.alpha = if (selectedDirection == TxDirection.REFUND) 1.0f else 0.45f
+        }
+        btnDirOut.setOnClickListener { selectedDirection = TxDirection.EXPENSE; refreshDirButtons() }
+        btnDirIn.setOnClickListener { selectedDirection = TxDirection.INCOME; refreshDirButtons() }
+        btnDirRefund.setOnClickListener { selectedDirection = TxDirection.REFUND; refreshDirButtons() }
+        refreshDirButtons()
+        val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        dirRow.addView(btnDirOut, lp)
+        dirRow.addView(btnDirIn, lp)
+        dirRow.addView(btnDirRefund, lp)
+        container.addView(dirRow)
+
+        val etMerchant = EditText(this).apply {
+            hint = "商户/对方名称"
+            setText(candidate.merchant)
+        }
+        container.addView(etMerchant)
+
+        val etAmount = EditText(this).apply {
+            hint = "金额（元，例如 506.00）"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(String.format(Locale.US, "%.2f", MoneyMath.minorToDouble(candidate.amountMinor, candidate.scale)))
+        }
+        container.addView(etAmount)
+
+        val inferredCat = AiClient.inferCategory(
+            "${candidate.noteTag} ${candidate.merchant}",
+            candidate.merchant,
+            candidate.direction
+        )
+        val etCategory = EditText(this).apply {
+            hint = "分类（如 餐饮 / 交通 / 日用 / 人情转账）"
+            setText(inferredCat)
+        }
+        container.addView(etCategory)
+
+        val etSummary = EditText(this).apply {
+            hint = "摘要备注"
+            setText(candidate.noteTag.ifBlank { "${candidate.merchant} ${candidate.appName}截图" })
+        }
+        container.addView(etSummary)
+
+        var selectedMergeTarget: LedgerEngine.OcrWeakCandidate? = null
+        if (conflict.weakCandidates.isNotEmpty()) {
+            val mergeHeader = TextView(this).apply {
+                textSize = 12f
+                text = "选择要合并的既有账单（仅点击「合并至选中账单」时生效）："
+                setPadding(0, (8 * resources.displayMetrics.density).toInt(), 0, (4 * resources.displayMetrics.density).toInt())
+            }
+            container.addView(mergeHeader)
+
+            val radioGroup = RadioGroup(this).apply {
+                orientation = RadioGroup.VERTICAL
+            }
+            val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+            conflict.weakCandidates.forEachIndexed { idx, option ->
+                val statusLabel = if (option.status == TxStatus.NEEDS_REVIEW) "待核对" else "已入账"
+                val amtLabel = MoneyMath.formatUnsignedMinor(option.amountMinor, option.currency, option.scale)
+                val rb = RadioButton(this).apply {
+                    id = View.generateViewId()
+                    textSize = 12f
+                    text = "${option.merchant} · $amtLabel · ${fmt.format(Date(option.occurredAtMs))} ($statusLabel)"
+                    setOnClickListener { selectedMergeTarget = option }
+                }
+                radioGroup.addView(rb)
+                if (conflict.weakCandidates.size == 1 && idx == 0) {
+                    rb.isChecked = true
+                    selectedMergeTarget = option
+                }
+            }
+            container.addView(radioGroup)
+        }
+
+        val scrollWrapper = ScrollView(this).apply {
+            addView(container)
+        }
+
+        fun commitWith(
+            mode: LedgerEngine.OcrCommitMode,
+            mergeTarget: LedgerEngine.OcrWeakCandidate?,
+            dialogToDismiss: AlertDialog
+        ) {
+            val editedAmt = etAmount.text.toString().trim().toDoubleOrNull()?.let { MoneyMath.doubleToMinor(it, candidate.scale) }
+            if (editedAmt == null || editedAmt <= 0L) {
+                Toast.makeText(this, "请输入大于 0 的有效金额", Toast.LENGTH_SHORT).show()
+                return
+            }
+            if (mode == LedgerEngine.OcrCommitMode.MERGE_INTO_EXISTING && mergeTarget == null) {
+                Toast.makeText(this, "请先在列表中明确勾选要合并的既有账单", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val editedMerchant = etMerchant.text.toString().trim()
+            val editedCategory = etCategory.text.toString().trim()
+            val editedSummary = etSummary.text.toString().trim()
+            dialogToDismiss.dismiss()
+            screenScope.launch {
+                val res = app.engine.commitOcrCandidate(
+                    candidate = candidate,
+                    editedMerchant = editedMerchant,
+                    editedCategory = editedCategory,
+                    editedAmountMinor = editedAmt,
+                    editedDirection = selectedDirection,
+                    editedSummary = editedSummary,
+                    mode = mode,
+                    mergeTargetTxId = mergeTarget?.txId,
+                    expectedMergeTargetRevision = mergeTarget?.revision
+                )
+                withContext(Dispatchers.Main) {
+                    if (isDestroyed || isFinishing) return@withContext
+                    val msg = when (res) {
+                        is LedgerEngine.OcrCommitResult.CommittedNew -> "已离线确认入账"
+                        is LedgerEngine.OcrCommitResult.MergedExisting -> "已合并至选中账单"
+                        is LedgerEngine.OcrCommitResult.AlreadyExists -> "同单号记录已存在，未重复入账"
+                        is LedgerEngine.OcrCommitResult.StrongIdConflict -> "强单号金额/方向冲突，已阻止覆盖"
+                        is LedgerEngine.OcrCommitResult.StrongIdIgnoredConflict -> "同强单号记录已被忽略，已阻止重复入账"
+                        LedgerEngine.OcrCommitResult.TargetNotFound -> "目标账单不存在，未合并"
+                        LedgerEngine.OcrCommitResult.MergeTargetMismatch -> "目标账单状态、版本或金额已变化，已阻止合并"
+                        LedgerEngine.OcrCommitResult.DeferredRestore -> "正在恢复备份，请稍后重试"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    onDone()
+                }
+            }
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("核对离线识图候选 ($positionLabel)")
+            .setView(scrollWrapper)
+            .setPositiveButton("确认记一笔", null)
+            .setNegativeButton("跳过/取消") { _, _ ->
+                onDone()
+            }
+        if (conflict.weakCandidates.isNotEmpty()) {
+            builder.setNeutralButton("合并至选中账单", null)
+        }
+        val dialog = builder.setCancelable(false).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                commitWith(LedgerEngine.OcrCommitMode.CREATE_NEW, null, dialog)
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                commitWith(LedgerEngine.OcrCommitMode.MERGE_INTO_EXISTING, selectedMergeTarget, dialog)
+            }
         }
         dialog.show()
     }

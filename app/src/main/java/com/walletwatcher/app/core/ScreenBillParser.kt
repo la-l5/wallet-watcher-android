@@ -330,7 +330,7 @@ object ScreenBillParser {
         "交易单号", "商户单号", "转账单号", "订单号", "商家订单号", "账单分类", "账单服务",
         "对订单有疑惑", "常见问题", "联系商户", "定位到聊天位置", "查看往来记录",
         "摇一摇", "去看看", "去使用", "立即领取", "评价", "展开", "收起", "分享", "全部账单",
-        "零钱", "微信零钱", "零钱通", "余额", "支付宝余额", "余额宝", "花呗", "信用卡", "储蓄卡"
+        "零钱", "微信零钱", "零钱余额", "零钱通", "余额", "支付宝余额", "余额宝", "花呗", "信用卡", "储蓄卡"
     )
 
     private val FIELD_LABEL_ONLY_TOKENS = setOf(
@@ -415,12 +415,13 @@ object ScreenBillParser {
         observedAtMs: Long,
         zoneId: ZoneId
     ): ScreenBillCapture? {
-        val explicitBillDetailHeader = texts.any {
-            it == "账单详情" || it == "当前状态" || it == "账单服务"
-        }
         val hasOrderIdLabel = texts.any {
             it == "交易单号" || it == "商户单号" || it == "转账单号"
         }
+        val hasStrongBillDetailHeader = texts.any {
+            it == "当前状态" || it == "账单服务"
+        } || texts.take(2).any { it == "账单详情" }
+        val hasBillDetailText = texts.any { it == "账单详情" }
         val billLabelHits = countExactOrPrefixLabels(
             texts,
             listOf("当前状态", "支付时间", "收款时间", "转账时间", "支付方式", "商户全称", "交易单号", "商户单号", "转账单号", "账单服务")
@@ -438,10 +439,13 @@ object ScreenBillParser {
             }
         }
 
-        // Only treat as BILL_DETAIL when genuine bill-detail structure exists (avoid misclassifying live result pages
-        // that merely show "支付方式" / "支付时间" / "交易单号" alongside a live "支付成功" header).
+        // Only treat as BILL_DETAIL when genuine bill-detail structure exists:
+        // - Strong bill-detail fields ("当前状态"/"账单服务") ALWAYS stay BILL_DETAIL even if status shows "支付成功".
+        // - A standalone bottom link "账单详情" on a live WeChat receipt/payment result page (e.g. "你已收款，资金已存入零钱")
+        //   must NOT hijack the live result page into BILL_DETAIL when no strong bill-detail header exists.
         val isBillDetail = when {
-            explicitBillDetailHeader -> true
+            hasStrongBillDetailHeader -> true
+            hasBillDetailText && livePayVerb == null && !hasReceiveAnchor -> true
             hasOrderIdLabel && livePayVerb == null && !hasReceiveAnchor -> true
             billLabelHits >= 3 && livePayVerb == null && !hasReceiveAnchor -> true
             else -> false
@@ -466,12 +470,13 @@ object ScreenBillParser {
         observedAtMs: Long,
         zoneId: ZoneId
     ): ScreenBillCapture? {
-        val explicitBillDetailHeader = texts.any {
-            it == "账单详情" || it == "交易状态" || it == "账单分类"
-        }
         val hasOrderIdLabel = texts.any {
             it == "订单号" || it == "商家订单号"
         }
+        val hasStrongBillDetailHeader = texts.any {
+            it == "交易状态" || it == "账单分类"
+        } || texts.take(2).any { it == "账单详情" }
+        val hasBillDetailText = texts.any { it == "账单详情" }
         val billLabelHits = countExactOrPrefixLabels(
             texts,
             listOf("付款方式", "商品说明", "收款方全称", "创建时间", "订单号", "商家订单号", "账单分类", "交易状态", "对方账户")
@@ -490,7 +495,8 @@ object ScreenBillParser {
         }
 
         val isBillDetail = when {
-            explicitBillDetailHeader -> true
+            hasStrongBillDetailHeader -> true
+            hasBillDetailText && livePayVerb == null && !hasReceiveAnchor -> true
             hasOrderIdLabel && livePayVerb == null && !hasReceiveAnchor -> true
             billLabelHits >= 3 && livePayVerb == null && !hasReceiveAnchor -> true
             else -> false

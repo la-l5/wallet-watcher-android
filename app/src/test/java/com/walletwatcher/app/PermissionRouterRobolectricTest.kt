@@ -628,4 +628,73 @@ class PermissionRouterRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun windowIdMismatchBuildsSingleFreshRebindTokenAndStopsStormsOrStaleSessions() {
+        val service = WalletAccessibilityService()
+        service.markBoundLifecycle()
+        val session1 = service.recordWindowState(
+            ScreenBillParser.PKG_WECHAT,
+            101,
+            "com.tencent.mm.plugin.wallet_core.ui.WalletOrderInfoNewUI"
+        )
+        val staleToken = com.walletwatcher.app.service.TrailingScanToken(
+            pkg = ScreenBillParser.PKG_WECHAT,
+            expectedWindowId = 101,
+            expectedSessionId = session1,
+            eventSeq = 5L,
+            expectedBindGen = 1L,
+            allowMismatchRebind = true
+        )
+
+        // 1. Mismatch on same package active window 202 produces one token bound to 202 preserving original causal eventSeq
+        val rebound = service.buildMismatchRebindToken(staleToken, observedActiveWindowId = 202)
+        assertNotNull(rebound)
+        assertEquals(202, rebound!!.expectedWindowId)
+        assertEquals(session1, rebound.expectedSessionId)
+        assertEquals(5L, rebound.eventSeq)
+        assertFalse("Second mismatch must never loop into a rebind storm", rebound.allowMismatchRebind)
+        assertNull(service.buildMismatchRebindToken(rebound, observedActiveWindowId = 303))
+
+        // 1b. If a newer real event (seq=10) is already queued before old scan finishes, stale mismatch rebind MUST NOT cancel/replace it
+        val newerRealEventToken = com.walletwatcher.app.service.TrailingScanToken(
+            pkg = ScreenBillParser.PKG_WECHAT,
+            expectedWindowId = 205,
+            expectedSessionId = session1,
+            eventSeq = 10L,
+            expectedBindGen = 1L,
+            allowMismatchRebind = true
+        )
+        assertTrue(service.tryAcceptTrailingToken(newerRealEventToken))
+        assertFalse(
+            "Late mismatch rebind from older seq=5 must NOT replace queued newer event seq=10",
+            service.tryAcceptTrailingToken(rebound)
+        )
+        assertEquals(newerRealEventToken, service.currentPendingTrailingTokenForTest())
+
+        // 2. Switching session invalidates mismatch rebind
+        service.recordWindowState(ScreenBillParser.PKG_WECHAT, 202, "com.tencent.mm.ui.LauncherUI")
+        assertNull(service.buildMismatchRebindToken(staleToken, observedActiveWindowId = 202))
+
+        // 3. ExternalIntentGuard rejects own FileProvider and file:// scheme
+        val ownAuth = "${context.packageName}.fileprovider"
+        assertFalse(
+            com.walletwatcher.app.core.ExternalIntentGuard.isSafeExternalContentUri(
+                android.net.Uri.parse("content://$ownAuth/updates/a.apk"),
+                ownAuth
+            )
+        )
+        assertFalse(
+            com.walletwatcher.app.core.ExternalIntentGuard.isSafeExternalContentUri(
+                android.net.Uri.parse("file:///sdcard/bill.zip"),
+                ownAuth
+            )
+        )
+        assertTrue(
+            com.walletwatcher.app.core.ExternalIntentGuard.isSafeExternalContentUri(
+                android.net.Uri.parse("content://com.android.providers.media.documents/document/image%3A1"),
+                ownAuth
+            )
+        )
+    }
 }

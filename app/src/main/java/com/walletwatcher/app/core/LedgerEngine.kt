@@ -2924,5 +2924,375 @@ class LedgerEngine(
             "com.taobao.taobao" to ("taobao://m.taobao.com/awp/base/orderlist.htm" to "打开淘宝订单"),
             "com.xunmeng.pinduoduo" to ("pinduoduo://com.xunmeng.pinduoduo/orders.html" to "打开拼多多订单")
         )
+
+        const val SOURCE_TYPE_OCR_SCREENSHOT = "ocr_screenshot"
+        private const val OCR_WEAK_MATCH_WINDOW_MS = 10L * 60L * 1000L
+    }
+
+    enum class OcrCommitMode {
+        CREATE_NEW,
+        MERGE_INTO_EXISTING
+    }
+
+    data class OcrWeakCandidate(
+        val txId: String,
+        val revision: Int,
+        val status: TxStatus,
+        val direction: TxDirection,
+        val amountMinor: Long,
+        val currency: String,
+        val scale: Int,
+        val merchant: String,
+        val occurredAtMs: Long,
+        val hasStrongId: Boolean
+    )
+
+    data class OcrConflictCheck(
+        val strongIdExactMatchTxId: String? = null,
+        val strongIdConflictTxId: String? = null,
+        val strongIdIgnoredTxId: String? = null,
+        val weakCandidates: List<OcrWeakCandidate> = emptyList()
+    ) {
+        val weakCandidateTxIds: List<String>
+            get() = weakCandidates.map { it.txId }
+    }
+
+    sealed class OcrCommitResult {
+        data class CommittedNew(val transaction: Transaction) : OcrCommitResult()
+        data class MergedExisting(val transaction: Transaction) : OcrCommitResult()
+        data class AlreadyExists(val existingTxId: String) : OcrCommitResult()
+        data class StrongIdConflict(val conflictingTxId: String) : OcrCommitResult()
+        data class StrongIdIgnoredConflict(val ignoredTxId: String) : OcrCommitResult()
+        object TargetNotFound : OcrCommitResult()
+        object MergeTargetMismatch : OcrCommitResult()
+        object DeferredRestore : OcrCommitResult()
+    }
+
+    /**
+     * Read-only pre-check before showing the OCR confirmation drawer.
+     * Detects exact strong-ID duplicates, strong-ID conflicts (different amount/direction/currency),
+     * active IGNORED strong-ID matches, and weak same-amount/near-time candidates for explicit user merge choice.
+     */
+    fun inspectOcrCandidate(
+        candidate: com.walletwatcher.app.ocr.OcrBillCandidate,
+        nowMs: Long = nowProvider()
+    ): OcrConflictCheck {
+        val extId = candidate.trustedOrderExternalId
+        val rcptKey = candidate.receiptDedupKey
+        val allNonReverted = store.listTransactions(limit = Int.MAX_VALUE)
+            .filter { it.status != TxStatus.REVERTED }
+
+        if (!extId.isNullOrBlank()) {
+            for (tx in allNonReverted) {
+                val sources = store.listSourcesForTransaction(tx.id)
+                if (sources.any { it.first.externalId == extId }) {
+                    if (tx.status == TxStatus.IGNORED) {
+                        return OcrConflictCheck(strongIdIgnoredTxId = tx.id)
+                    }
+                    val sameEvent = tx.direction == candidate.direction &&
+                        tx.amountMinor == candidate.amountMinor &&
+                        tx.currency.equals(candidate.currency, ignoreCase = true)
+                    return if (sameEvent) {
+                        OcrConflictCheck(strongIdExactMatchTxId = tx.id)
+                    } else {
+                        OcrConflictCheck(strongIdConflictTxId = tx.id)
+                    }
+                }
+            }
+        }
+        if (!rcptKey.isNullOrBlank()) {
+            for (tx in allNonReverted) {
+                val sources = store.listSourcesForTransaction(tx.id)
+                if (sources.any { it.first.shortFingerprint == rcptKey }) {
+                    if (tx.status == TxStatus.IGNORED) {
+                        return OcrConflictCheck(strongIdIgnoredTxId = tx.id)
+                    }
+                    return OcrConflictCheck(strongIdExactMatchTxId = tx.id)
+                }
+            }
+        }
+
+        val refTime = candidate.eventTimeMs ?: nowMs
+        val weakMatches = allNonReverted.asSequence()
+            .filter { it.status == TxStatus.RECORDED || it.status == TxStatus.NEEDS_REVIEW }
+            .filter { tx ->
+                tx.direction == candidate.direction &&
+                    tx.amountMinor == candidate.amountMinor &&
+                    tx.currency.equals(candidate.currency, ignoreCase = true) &&
+                    kotlin.math.abs(tx.occurredAtMs - refTime) <= OCR_WEAK_MATCH_WINDOW_MS
+            }
+            .mapNotNull { tx ->
+                val srcs = store.listSourcesForTransaction(tx.id)
+                val existingStrongIds = srcs.mapNotNull { it.first.externalId?.takeIf { id -> id.isNotBlank() } }
+                if (!extId.isNullOrBlank() && existingStrongIds.any { it != extId }) {
+                    return@mapNotNull null
+                }
+                OcrWeakCandidate(
+                    txId = tx.id,
+                    revision = tx.revision,
+                    status = tx.status,
+                    direction = tx.direction,
+                    amountMinor = tx.amountMinor,
+                    currency = tx.currency,
+                    scale = tx.scale,
+                    merchant = tx.merchant,
+                    occurredAtMs = tx.occurredAtMs,
+                    hasStrongId = existingStrongIds.isNotEmpty()
+                )
+            }
+            .sortedBy { kotlin.math.abs(it.occurredAtMs - refTime) }
+            .toList()
+
+        return OcrConflictCheck(weakCandidates = weakMatches)
+    }
+
+    /**
+     * Dedicated purely-local commit entry for user-confirmed manual OCR candidates.
+     * - Strictly preserves lock ordering replayLock -> finalizeLock -> bufferLock.
+     * - NEVER enqueues into pendingAiQueue (100% offline even if cloud AI mode is configured).
+     * - Writes sourceType = "ocr_screenshot" with schema-3 compatibility and zero raw OCR text/PII.
+     * - If user edits amount or direction away from OCR candidate, downgrades strong ID so inconsistent
+     *   strong evidence (e.g., refund hash tied to original amount) is never persisted.
+     * - Verifies active strong IDs across RECORDED, NEEDS_REVIEW, and IGNORED transactions.
+     * - On MERGE, atomically re-verifies target revision, status (never IGNORED/REVERTED), direction,
+     *   amount, currency, and strong-ID compatibility inside the same transaction.
+     */
+    fun commitOcrCandidate(
+        candidate: com.walletwatcher.app.ocr.OcrBillCandidate,
+        editedMerchant: String,
+        editedCategory: String,
+        editedAmountMinor: Long,
+        editedDirection: TxDirection,
+        editedSummary: String,
+        mode: OcrCommitMode = OcrCommitMode.CREATE_NEW,
+        mergeTargetTxId: String? = null,
+        expectedMergeTargetRevision: Int? = null,
+        nowMs: Long = nowProvider()
+    ): OcrCommitResult {
+        require(editedAmountMinor > 0L) { "OCR commit amount must be positive" }
+        val result: OcrCommitResult = synchronized(replayLock) {
+            synchronized(finalizeLock) {
+                val isRestoring = synchronized(bufferLock) { restoring }
+                if (isRestoring) return@synchronized OcrCommitResult.DeferredRestore
+
+                val profile = store.loadProfile()
+                val safeMerchant = PrivacySanitizer.sanitize(editedMerchant.ifBlank { candidate.merchant }, profile)
+                    .first.trim().ifBlank { "待确认商户" }.take(40)
+                val safeSummary = PrivacySanitizer.sanitize(editedSummary.ifBlank { "$safeMerchant 截图记账" }, profile)
+                    .first.trim().ifBlank { "$safeMerchant 截图记账" }.take(64)
+                val finalCategory = editedCategory.ifBlank {
+                    AiClient.inferCategory("$safeSummary $safeMerchant", safeMerchant, editedDirection)
+                }
+                val strongEvidenceModified = editedDirection != candidate.direction ||
+                    editedAmountMinor != candidate.amountMinor
+                val rawExtId = candidate.trustedOrderExternalId
+                val rawRcptKey = candidate.receiptDedupKey
+                val persistedExtId = if (strongEvidenceModified) null else rawExtId
+                val persistedRcptKey = if (strongEvidenceModified) null else rawRcptKey
+                val occurredAt = candidate.eventTimeMs ?: nowMs
+
+                store.runInTransaction {
+                    // Atomic strong-ID & receipt-key verification across RECORDED, NEEDS_REVIEW, and IGNORED
+                    // Always check the original strong ID first so editing amount/direction cannot bypass an
+                    // existing strong-ID conflict in the ledger.
+                    val nonRevertedTxs = store.listTransactions(limit = Int.MAX_VALUE)
+                        .filter { it.status != TxStatus.REVERTED }
+                    if (!rawExtId.isNullOrBlank()) {
+                        for (tx in nonRevertedTxs) {
+                            val srcs = store.listSourcesForTransaction(tx.id)
+                            if (srcs.any { it.first.externalId == rawExtId }) {
+                                if (tx.status == TxStatus.IGNORED) {
+                                    return@runInTransaction OcrCommitResult.StrongIdIgnoredConflict(tx.id)
+                                }
+                                val same = tx.direction == editedDirection &&
+                                    tx.amountMinor == editedAmountMinor &&
+                                    tx.currency.equals(candidate.currency, ignoreCase = true)
+                                return@runInTransaction if (same) {
+                                    OcrCommitResult.AlreadyExists(tx.id)
+                                } else {
+                                    OcrCommitResult.StrongIdConflict(tx.id)
+                                }
+                            }
+                        }
+                    }
+                    if (!rawRcptKey.isNullOrBlank()) {
+                        for (tx in nonRevertedTxs) {
+                            val srcs = store.listSourcesForTransaction(tx.id)
+                            if (srcs.any { it.first.shortFingerprint == rawRcptKey }) {
+                                if (tx.status == TxStatus.IGNORED) {
+                                    return@runInTransaction OcrCommitResult.StrongIdIgnoredConflict(tx.id)
+                                }
+                                val same = tx.direction == editedDirection &&
+                                    tx.amountMinor == editedAmountMinor &&
+                                    tx.currency.equals(candidate.currency, ignoreCase = true)
+                                return@runInTransaction if (same) {
+                                    OcrCommitResult.AlreadyExists(tx.id)
+                                } else {
+                                    OcrCommitResult.StrongIdConflict(tx.id)
+                                }
+                            }
+                        }
+                    }
+
+                    val amountCand = AmountCandidate(
+                        candidateId = "ocr_amt_0",
+                        amountMinor = editedAmountMinor,
+                        currency = candidate.currency,
+                        scale = candidate.scale,
+                        role = AmountRole.PAID
+                    )
+                    val ocrSource = TransactionSource(
+                        sourceType = SOURCE_TYPE_OCR_SCREENSHOT,
+                        appPackage = candidate.appPackage,
+                        appName = candidate.appName,
+                        externalId = persistedExtId,
+                        observedAtMs = nowMs,
+                        sourceEventTimeMs = candidate.eventTimeMs,
+                        amountCandidates = listOf(amountCand),
+                        matcherVersion = "v4-ocr-local-1",
+                        shortFingerprint = persistedRcptKey.orEmpty(),
+                        merchantHint = safeMerchant,
+                        channelLabel = candidate.appName
+                    )
+
+                    if (mode == OcrCommitMode.MERGE_INTO_EXISTING) {
+                        val targetId = mergeTargetTxId ?: return@runInTransaction OcrCommitResult.TargetNotFound
+                        val existing = store.getTransaction(targetId)
+                            ?: return@runInTransaction OcrCommitResult.TargetNotFound
+                        if (existing.status != TxStatus.RECORDED && existing.status != TxStatus.NEEDS_REVIEW) {
+                            return@runInTransaction OcrCommitResult.MergeTargetMismatch
+                        }
+                        if (expectedMergeTargetRevision == null || existing.revision != expectedMergeTargetRevision) {
+                            return@runInTransaction OcrCommitResult.MergeTargetMismatch
+                        }
+                        if (existing.direction != editedDirection ||
+                            existing.amountMinor != editedAmountMinor ||
+                            !existing.currency.equals(candidate.currency, ignoreCase = true)
+                        ) {
+                            return@runInTransaction OcrCommitResult.MergeTargetMismatch
+                        }
+                        val existingPairs = store.listSourcesForTransaction(existing.id)
+                        // Check ORIGINAL OCR strong ID (rawExtId) separately from persistedExtId so editing
+                        // amount/direction can NEVER bypass a conflict against a target owning a different strong ID.
+                        val conflictCheckExtId = rawExtId ?: persistedExtId
+                        if (!conflictCheckExtId.isNullOrBlank() &&
+                            existingPairs.any { !it.first.externalId.isNullOrBlank() && it.first.externalId != conflictCheckExtId }
+                        ) {
+                            return@runInTransaction OcrCommitResult.StrongIdConflict(existing.id)
+                        }
+                        val existingLinks = existingPairs.map { it.second }
+                        val newTx = existing.copy(
+                            merchant = if (existing.merchant == "未知商户" || existing.merchant == "待确认商户") safeMerchant else existing.merchant,
+                            category = finalCategory,
+                            itemSummary = if (existing.itemSummary.startsWith("未知商户")) safeSummary else existing.itemSummary,
+                            sourceChannels = (existing.sourceChannels + "${candidate.appName}截图").distinct(),
+                            mergedNotifications = existing.mergedNotifications + 1,
+                            status = TxStatus.RECORDED,
+                            updatedAtMs = nowMs,
+                            revision = existing.revision + 1,
+                            aiReasoning = existing.aiReasoning + " [已手动合并离线OCR截图]"
+                        )
+                        val link = TransactionSourceLink(
+                            transactionId = newTx.id,
+                            sourceId = ocrSource.id,
+                            linkRole = SourceLinkRole.CORROBORATING_CHANNEL,
+                            candidateId = amountCand.candidateId
+                        )
+                        val change = TransactionChange(
+                            opType = ChangeOpType.MERGE,
+                            affectedTxIds = listOf(existing.id),
+                            beforeRevisions = mapOf(existing.id to existing.revision),
+                            afterRevisions = mapOf(existing.id to newTx.revision),
+                            inversePayloadJson = JSONObject().apply {
+                                put("transactions", JSONArray().put(BackupCodec.txToJson(existing)))
+                                put("restoreLinksTxIds", JSONArray().put(existing.id))
+                                put("restoreLinks", JSONArray().apply {
+                                    for (l in existingLinks) {
+                                        put(JSONObject().apply {
+                                            put("transactionId", l.transactionId)
+                                            put("sourceId", l.sourceId)
+                                            put("linkRole", l.linkRole.name)
+                                            put("candidateId", l.candidateId ?: JSONObject.NULL)
+                                        })
+                                    }
+                                })
+                            }.toString(),
+                            createdAtMs = nowMs
+                        )
+                        store.saveTransactionBundle(
+                            transactions = listOf(newTx),
+                            sources = listOf(ocrSource),
+                            links = listOf(link),
+                            change = change
+                        )
+                        store.addLog("OCR_MERGE", "已手动合并离线OCR截图至既有账单")
+                        return@runInTransaction OcrCommitResult.MergedExisting(newTx)
+                    }
+
+                    // Create new transaction locally (zero raw OCR text in sanitizedText or logs)
+                    val txId = UUID.randomUUID().toString()
+                    val structuredEvidence = "[离线OCR截图] 渠道=${candidate.appName} 方向=${editedDirection.name} 金额=${MoneyMath.formatUnsignedMinor(editedAmountMinor, candidate.currency, candidate.scale)} 商户=$safeMerchant"
+                    val deepLinkPair = DEEP_LINKS[candidate.appPackage]
+                    val reasoning = if (strongEvidenceModified &&
+                        (!candidate.trustedOrderExternalId.isNullOrBlank() || !candidate.receiptDedupKey.isNullOrBlank())
+                    ) {
+                        "离线OCR截图识别并经用户修改金额/方向后确认入账（已降级原强单号，纯本地零联网）"
+                    } else {
+                        "离线OCR截图识别并经用户确认入账（纯本地零联网）"
+                    }
+                    val newTx = Transaction(
+                        id = txId,
+                        occurredAtMs = occurredAt,
+                        observedAtMs = nowMs,
+                        updatedAtMs = nowMs,
+                        revision = 1,
+                        direction = editedDirection,
+                        amountMinor = editedAmountMinor,
+                        currency = candidate.currency,
+                        scale = candidate.scale,
+                        merchant = safeMerchant,
+                        itemSummary = safeSummary,
+                        category = finalCategory,
+                        paymentMethod = candidate.paymentMethod.ifBlank { candidate.appName },
+                        sourceChannels = listOf("${candidate.appName}截图"),
+                        mergedNotifications = 1,
+                        status = TxStatus.RECORDED,
+                        deepLink = deepLinkPair?.first.orEmpty(),
+                        deepLinkLabel = deepLinkPair?.second.orEmpty(),
+                        sanitizedText = structuredEvidence,
+                        aiModeUsed = AiConfig.MODE_LOCAL,
+                        aiReasoning = reasoning
+                    )
+                    val link = TransactionSourceLink(
+                        transactionId = newTx.id,
+                        sourceId = ocrSource.id,
+                        linkRole = SourceLinkRole.PRIMARY_PAYMENT,
+                        candidateId = amountCand.candidateId
+                    )
+                    val change = TransactionChange(
+                        opType = ChangeOpType.CREATE,
+                        affectedTxIds = listOf(newTx.id),
+                        beforeRevisions = emptyMap(),
+                        afterRevisions = mapOf(newTx.id to newTx.revision),
+                        inversePayloadJson = JSONObject().apply {
+                            put("removeTxIds", JSONArray().put(newTx.id))
+                        }.toString(),
+                        createdAtMs = nowMs
+                    )
+                    store.saveTransactionBundle(
+                        transactions = listOf(newTx),
+                        sources = listOf(ocrSource),
+                        links = listOf(link),
+                        change = change
+                    )
+                    store.addLog("OCR_COMMIT", "离线OCR截图确认入账成功")
+                    OcrCommitResult.CommittedNew(newTx)
+                }
+            }
+        }
+        if (result is OcrCommitResult.CommittedNew || result is OcrCommitResult.MergedExisting) {
+            notifyChanged()
+        }
+        return result
     }
 }

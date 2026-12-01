@@ -7,7 +7,7 @@ import org.junit.Test
 
 class LedgerEngineCoreTest {
 
-    private class InMemoryLedgerStore(
+    internal class InMemoryLedgerStore(
         private var profile: UserProfile = UserProfile(
             realName = "林晓明",
             aliases = listOf("小明"),
