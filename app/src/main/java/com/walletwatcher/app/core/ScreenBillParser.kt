@@ -295,6 +295,15 @@ object ScreenBillParser {
         "验证指纹", "指纹支付", "面容支付", "刷脸支付", "确认支付", "立即付款", "验证支付密码"
     )
 
+    private val CHECKOUT_INCOMPLETE_TEXTS = listOf(
+        "确认付款", "立即支付", "去付款", "选择付款方式", "更换付款方式",
+        "切换付款方式", "同意协议并付款", "确认交易", "等待付款", "立即开通并支付"
+    )
+
+    private val UNCONFIRMED_CREDIT_PROMO_HINTS = listOf(
+        "花呗", "借呗", "先用后付", "分期", "立减", "推荐", "开通", "免息", "额度", "优惠"
+    )
+
     private val CHAT_SCREEN_CUES = listOf(
         "按住说话", "切换到按住说话", "切换到语音", "更多功能按钮", "输入消息", "发送语音"
     )
@@ -399,8 +408,9 @@ object ScreenBillParser {
             .toList()
         if (texts.isEmpty()) return null
 
-        // Hard privacy guard: never touch password prompts or normal chat screens
+        // Hard privacy guard: never touch password prompts, incomplete checkout pages, or normal chat screens
         if (texts.any { t -> PASSWORD_OR_AUTH_TEXTS.any { t.contains(it) } }) return null
+        if (texts.any { t -> CHECKOUT_INCOMPLETE_TEXTS.any { t.contains(it) } }) return null
         if (texts.any { t -> CHAT_SCREEN_CUES.any { t.contains(it) } }) return null
 
         return when (packageName) {
@@ -529,7 +539,7 @@ object ScreenBillParser {
         val choice = findPrimaryAmount(texts, preferSigned = false) ?: return null
         val amount = choice.amount
         val paymentMethod = findFieldValue(texts, listOf("付款方式", "支付方式", "扣款方式"))
-            ?: texts.firstOrNull { isPaymentMethodLine(it) }.orEmpty()
+            ?: texts.firstOrNull { isSafeFallbackPaymentMethodLine(it) }.orEmpty()
         val itemDesc = findFieldValue(texts, listOf("商品", "商品说明"))?.take(32).orEmpty()
         val rawNote = findFieldValue(texts, listOf("备注", "转账说明")).orEmpty()
         val nonMerchantIndices = collectNonMerchantIndices(texts)
@@ -1061,6 +1071,16 @@ object ScreenBillParser {
     private fun isPaymentMethodLine(text: String): Boolean {
         return listOf("储蓄卡", "信用卡", "借记卡", "微信零钱", "零钱通", "支付宝余额", "余额宝", "花呗", "亲属卡", "先用后付")
             .any { text.contains(it) } && text.length <= 24
+    }
+
+    /**
+     * Fallback payment-method scan when no explicit "付款方式/支付方式/扣款方式" label exists:
+     * never picks unconfirmed credit/promotional texts (e.g. Alipay's unselected "花呗" promo card).
+     */
+    private fun isSafeFallbackPaymentMethodLine(text: String): Boolean {
+        if (!isPaymentMethodLine(text)) return false
+        if (UNCONFIRMED_CREDIT_PROMO_HINTS.any { text.contains(it) }) return false
+        return true
     }
 
     internal fun hashOrderId(pkg: String, rawOrder: String): String {

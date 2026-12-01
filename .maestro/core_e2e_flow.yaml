@@ -1,0 +1,73 @@
+appId: com.walletwatcher.app.debug
+---
+- launchApp:
+    clearState: true
+    permissions:
+      all: allow
+
+# 1. Verify main header and full toolbar visibility (no right-edge clipping of 导出CSV)
+- assertVisible: "钱包自动记账 · 开源公测底座"
+- assertVisible: "全部(0)"
+- assertVisible: "待核对(0)"
+- assertVisible: "识图记账"
+- assertVisible: "导入账单"
+- assertVisible: "导出CSV"
+
+# 2. Trigger built-in self-test transaction and verify ledger ingestion
+- tapOn: "发测试单"
+- extendedWaitUntil:
+    visible:
+      text: "主账本\\([1-9]\\d*\\)"
+    timeout: 15000
+
+# 3. Open transaction detail, mark as ignored, verify in Ignored tab
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tvTitle"
+    index: 0
+- extendedWaitUntil:
+    visible: "关闭"
+    timeout: 5000
+- scrollUntilVisible:
+    element: "标为误记/移出"
+    direction: DOWN
+- tapOn: "标为误记/移出"
+- extendedWaitUntil:
+    visible:
+      text: "内部/忽略\\([1-9]\\d*\\)"
+    timeout: 5000
+
+# 4. Switch to Ignored tab, open an ignored record, and restore it back to Main Ledger
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tabIgnored"
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tvTitle"
+    index: 0
+- extendedWaitUntil:
+    visible: "关闭"
+    timeout: 5000
+- scrollUntilVisible:
+    element: "捞回为真实支出"
+    direction: DOWN
+- tapOn: "捞回为真实支出"
+- extendedWaitUntil:
+    visible:
+      text: "主账本\\([1-9]\\d*\\)"
+    timeout: 5000
+
+# 5. Open Diagnostic Log tab, preview sanitized diagnostic bundle, and copy
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tabLogs"
+- assertVisible: "预览/导出诊断包"
+- tapOn: "预览/导出诊断包"
+- extendedWaitUntil:
+    visible: "脱敏诊断包预览（导出前核对）"
+    timeout: 5000
+- assertVisible:
+    text: ".*0\\.2\\.0-beta\\.7.*"
+- tapOn: "一键复制"
+
+# 6. Return to main ledger tab and verify CSV / OCR quick buttons stay responsive
+- tapOn:
+    id: "com.walletwatcher.app.debug:id/tabLedger"
+- assertVisible: "导出CSV"
+- assertVisible: "识图记账"

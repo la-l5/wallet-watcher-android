@@ -52,7 +52,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Mode 1 Offline OCR: share single or multiple payment screenshots -->
+            <!-- Mode 1 Offline OCR: view or share single/multiple payment screenshots -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="image/*" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -71,6 +76,9 @@
                 <data android:scheme="content" android:mimeType="application/x-zip-compressed" />
                 <data android:scheme="content" android:mimeType="text/csv" />
                 <data android:scheme="content" android:mimeType="text/comma-separated-values" />
+                <data android:scheme="content" android:mimeType="text/tab-separated-values" />
+                <data android:scheme="content" android:mimeType="text/plain" />
+                <data android:scheme="content" android:mimeType="application/vnd.ms-excel" />
                 <data android:scheme="content" android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
                 <data android:scheme="content" android:mimeType="application/octet-stream" />
             </intent-filter>
@@ -81,6 +89,9 @@
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="text/csv" />
                 <data android:mimeType="text/comma-separated-values" />
+                <data android:mimeType="text/tab-separated-values" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="application/vnd.ms-excel" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>

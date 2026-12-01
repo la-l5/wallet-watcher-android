@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.PowerManager
 import com.walletwatcher.app.core.BackupManager
+import com.walletwatcher.app.core.DiagnosticLogBuffer
 import com.walletwatcher.app.core.LedgerDatabase
 import com.walletwatcher.app.core.LedgerEngine
 import com.walletwatcher.app.ocr.OcrAssetProvider
@@ -28,6 +29,8 @@ class WalletApp : Application() {
 
     lateinit var backupManager: BackupManager
         private set
+
+    val diagnosticLogs: DiagnosticLogBuffer = DiagnosticLogBuffer(capacity = 200)
 
     val ocrEngine: OfflineOcrEngine by lazy {
         OfflineOcrEngine(

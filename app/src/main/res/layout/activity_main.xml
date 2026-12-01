@@ -263,7 +263,7 @@
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingHorizontal="10dp"
+            android:paddingHorizontal="8dp"
             android:paddingTop="6dp">
 
             <Button
@@ -271,9 +271,11 @@
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
+                android:layout_marginEnd="4dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="7dp"
                 android:text="全部"
                 android:textSize="11sp" />
 
@@ -282,9 +284,11 @@
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
+                android:layout_marginEnd="4dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="7dp"
                 android:text="待核对(0)"
                 android:textSize="11sp" />
 
@@ -293,9 +297,11 @@
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
+                android:layout_marginEnd="4dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="7dp"
                 android:text="识图记账"
                 android:textSize="11sp" />
 
@@ -304,9 +310,11 @@
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
-                android:layout_marginEnd="6dp"
+                android:layout_marginEnd="4dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="7dp"
                 android:text="导入账单"
                 android:textSize="11sp" />
 
@@ -315,8 +323,10 @@
                 style="@style/Widget.MaterialComponents.Button.OutlinedButton"
                 android:layout_width="wrap_content"
                 android:layout_height="34dp"
+                android:insetLeft="0dp"
+                android:insetRight="0dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="10dp"
+                android:paddingHorizontal="7dp"
                 android:text="导出CSV"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -338,7 +348,7 @@
             android:layout_height="36dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
-            android:text="复制脱敏交易诊断"
+            android:text="预览/导出诊断包"
             android:textSize="12sp" />
 
         <Button

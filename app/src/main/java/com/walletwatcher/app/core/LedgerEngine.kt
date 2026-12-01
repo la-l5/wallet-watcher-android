@@ -1324,9 +1324,13 @@ class LedgerEngine(
             if (billTx.amountMinor != targetTx.amountMinor || billTx.currency != targetTx.currency) {
                 return@runInTransaction null
             }
+            val isRefundIncomePair = (billTx.direction == TxDirection.REFUND && targetTx.direction == TxDirection.INCOME) ||
+                (billTx.direction == TxDirection.INCOME && targetTx.direction == TxDirection.REFUND)
+            val isRefundUpgrade = billTx.direction == TxDirection.REFUND && targetTx.direction == TxDirection.INCOME
             val compatibleDir = billTx.direction == targetTx.direction ||
                 (billTx.direction == TxDirection.INCOME && targetTx.direction == TxDirection.REIMBURSEMENT_OFFSET) ||
-                (billTx.direction == TxDirection.REIMBURSEMENT_OFFSET && targetTx.direction == TxDirection.INCOME)
+                (billTx.direction == TxDirection.REIMBURSEMENT_OFFSET && targetTx.direction == TxDirection.INCOME) ||
+                isRefundIncomePair
             if (!compatibleDir) return@runInTransaction null
             if (expectedBillRevision != null && billTx.revision != expectedBillRevision) {
                 return@runInTransaction null
@@ -1338,13 +1342,15 @@ class LedgerEngine(
             val billPaired = store.listSourcesForTransaction(billTx.id)
             val targetPaired = store.listSourcesForTransaction(targetTx.id)
             val billSources = billPaired.map { it.first }
-            if (billSources.none { it.sourceType == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL }) {
+            val isOfficialBillMerge = billSources.any { it.sourceType == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL }
+            val isLinkedCrossChannelReviewMerge = billTx.status == TxStatus.NEEDS_REVIEW && billTx.relatedTxId == targetTx.id
+            if (!isOfficialBillMerge && !isLinkedCrossChannelReviewMerge) {
                 return@runInTransaction null
             }
 
             val now = nowProvider()
-            val targetGeneric = AiClient.isGenericMerchant(targetTx.merchant)
-            val billConcrete = !AiClient.isGenericMerchant(billTx.merchant)
+            val targetGeneric = isAcquirerOrBankGenericMerchant(targetTx.merchant)
+            val billConcrete = !isAcquirerOrBankGenericMerchant(billTx.merchant)
             val shouldUpgradeMerchant = targetGeneric && billConcrete
             val finalMerchant = if (shouldUpgradeMerchant) billTx.merchant else targetTx.merchant
 
@@ -1356,13 +1362,15 @@ class LedgerEngine(
                 targetTx.itemSummary
             }
 
+            val finalDirection = if (isRefundIncomePair) TxDirection.REFUND else targetTx.direction
             val genericCategories = setOf("日用", "副业/其他收入", "人情转账")
-            val userRule = AiClient.matchUserMerchantRule(userRules, finalMerchant, targetTx.direction)
+            val userRule = AiClient.matchUserMerchantRule(userRules, finalMerchant, finalDirection)
             val finalCategory = when {
                 userRule != null -> userRule.category
+                isRefundUpgrade -> billTx.category.ifBlank { "退款" }
                 targetTx.category in genericCategories && billTx.category !in genericCategories -> billTx.category
                 shouldUpgradeMerchant && targetTx.category in genericCategories -> {
-                    AiClient.inferCategory("$finalSummary $finalMerchant", finalMerchant, targetTx.direction)
+                    AiClient.inferCategory("$finalSummary $finalMerchant", finalMerchant, finalDirection)
                 }
                 else -> targetTx.category
             }
@@ -1376,12 +1384,23 @@ class LedgerEngine(
             }
 
             val updatedChannels = (targetTx.sourceChannels + billTx.sourceChannels).distinct()
-            val suffix = if (shouldUpgradeMerchant) {
-                " [用户确认合并官方账单回填]"
+            val suffix = when {
+                isRefundIncomePair -> " [用户确认合并退款入账核验]"
+                shouldUpgradeMerchant -> " [用户确认合并官方账单回填]"
+                else -> " [用户确认合并官方账单核验]"
+            }
+            val finalRelatedTxId = if (finalDirection == TxDirection.REFUND && targetTx.relatedTxId.isNullOrBlank()) {
+                store.findRecentExpenseForRefund(
+                    amountMinor = targetTx.amountMinor,
+                    currency = targetTx.currency,
+                    merchant = finalMerchant,
+                    sinceMs = targetTx.occurredAtMs - 30L * 86400_000L
+                )?.id ?: targetTx.relatedTxId
             } else {
-                " [用户确认合并官方账单核验]"
+                targetTx.relatedTxId
             }
             val updatedTarget = targetTx.copy(
+                direction = finalDirection,
                 merchant = finalMerchant,
                 itemSummary = finalSummary,
                 category = finalCategory,
@@ -1389,6 +1408,7 @@ class LedgerEngine(
                 sourceChannels = updatedChannels,
                 mergedNotifications = targetTx.mergedNotifications + billTx.mergedNotifications,
                 status = if (targetTx.status == TxStatus.NEEDS_REVIEW) TxStatus.RECORDED else targetTx.status,
+                relatedTxId = finalRelatedTxId,
                 updatedAtMs = now,
                 revision = targetTx.revision + 1,
                 aiReasoning = targetTx.aiReasoning + suffix
@@ -1452,6 +1472,172 @@ class LedgerEngine(
                 "BILL_MERGE",
                 "已手动合并官方账单(${billTxId.take(8)})至账单(${targetTxId.take(8)}) -> 状态=${res.first.status.name} / v${res.first.revision}"
             )
+            notifyChanged()
+        }
+        res
+    }
+
+    sealed class DetailMergeAction {
+        abstract val target: Transaction
+        data class EqualMerge(override val target: Transaction) : DetailMergeAction()
+        data class SplitFundingLink(override val target: Transaction) : DetailMergeAction()
+    }
+
+    /**
+     * Unified read-only resolver used by transaction detail UI to determine whether a NEEDS_REVIEW
+     * transaction has a valid explicit merge action (equal-amount corroboration OR composite split-funding link).
+     */
+    fun findDetailMergeAction(txId: String): DetailMergeAction? {
+        val tx = store.getTransaction(txId) ?: return null
+        if (tx.status != TxStatus.NEEDS_REVIEW || tx.relatedTxId.isNullOrBlank()) return null
+        val target = store.getTransaction(tx.relatedTxId) ?: return null
+        if (target.id == tx.id || target.status == TxStatus.REVERTED) return null
+        if (tx.currency != target.currency) return null
+
+        val compatibleDir = tx.direction == target.direction ||
+            (tx.direction == TxDirection.INCOME && target.direction == TxDirection.REIMBURSEMENT_OFFSET) ||
+            (tx.direction == TxDirection.REIMBURSEMENT_OFFSET && target.direction == TxDirection.INCOME) ||
+            (tx.direction == TxDirection.REFUND && target.direction == TxDirection.INCOME) ||
+            (tx.direction == TxDirection.INCOME && target.direction == TxDirection.REFUND)
+
+        if (tx.amountMinor == target.amountMinor && compatibleDir) {
+            return DetailMergeAction.EqualMerge(target)
+        }
+        if (tx.direction == TxDirection.EXPENSE &&
+            target.direction == TxDirection.EXPENSE &&
+            tx.amountMinor > 0L &&
+            tx.amountMinor < target.amountMinor &&
+            findUnlinkedSplitPartCandidateId(target.id, tx.amountMinor, tx.currency) != null
+        ) {
+            return DetailMergeAction.SplitFundingLink(target)
+        }
+        return null
+    }
+
+    private fun findUnlinkedSplitPartCandidateId(
+        compositeTxId: String,
+        partAmountMinor: Long,
+        currency: String
+    ): String? {
+        val paired = store.listSourcesForTransaction(compositeTxId)
+        val linkedSplitCandIds = paired
+            .filter { it.second.linkRole == SourceLinkRole.SPLIT_FUNDING }
+            .mapNotNull { it.second.candidateId }
+            .toSet()
+        for ((src, _) in paired) {
+            val match = src.amountCandidates.firstOrNull { cand ->
+                cand.role == AmountRole.SPLIT_PART &&
+                    cand.currency == currency &&
+                    cand.amountMinor == partAmountMinor &&
+                    cand.candidateId !in linkedSplitCandIds
+            }
+            if (match != null) return match.candidateId
+        }
+        return null
+    }
+
+    /**
+     * Explicit user confirmation to link a NEEDS_REVIEW split-funding debit (e.g., 15.00 bank card)
+     * onto its parent composite payment (e.g., 25.00 = 10.00 balance + 15.00 bank card).
+     * Keeps equal-amount merge checks untouched, atomically reverts the duplicate split row so monthly
+     * totals count 25.00 once, preserves both sources, and writes a full undoable TransactionChange.
+     */
+    fun linkSplitFundingCandidate(
+        splitTxId: String,
+        compositeTxId: String,
+        expectedSplitRevision: Int? = null,
+        expectedCompositeRevision: Int? = null
+    ): Pair<Transaction, TransactionChange>? = synchronized(finalizeLock) {
+        if (splitTxId == compositeTxId) return@synchronized null
+        val res = store.runInTransaction {
+            val splitTx = store.getTransaction(splitTxId) ?: return@runInTransaction null
+            val targetTx = store.getTransaction(compositeTxId) ?: return@runInTransaction null
+            if (splitTx.status != TxStatus.NEEDS_REVIEW || splitTx.relatedTxId != targetTx.id) {
+                return@runInTransaction null
+            }
+            if (targetTx.status == TxStatus.REVERTED) return@runInTransaction null
+            if (splitTx.direction != TxDirection.EXPENSE || targetTx.direction != TxDirection.EXPENSE) {
+                return@runInTransaction null
+            }
+            if (splitTx.currency != targetTx.currency || splitTx.amountMinor <= 0L || splitTx.amountMinor >= targetTx.amountMinor) {
+                return@runInTransaction null
+            }
+            if (expectedSplitRevision != null && splitTx.revision != expectedSplitRevision) {
+                return@runInTransaction null
+            }
+            if (expectedCompositeRevision != null && targetTx.revision != expectedCompositeRevision) {
+                return@runInTransaction null
+            }
+
+            val partCandidateId = findUnlinkedSplitPartCandidateId(targetTx.id, splitTx.amountMinor, splitTx.currency)
+                ?: return@runInTransaction null
+
+            val splitPaired = store.listSourcesForTransaction(splitTx.id)
+            val targetPaired = store.listSourcesForTransaction(targetTx.id)
+            val now = nowProvider()
+
+            val updatedChannels = (targetTx.sourceChannels + splitTx.sourceChannels).distinct()
+            val updatedTarget = targetTx.copy(
+                sourceChannels = updatedChannels,
+                mergedNotifications = targetTx.mergedNotifications + splitTx.mergedNotifications,
+                updatedAtMs = now,
+                revision = targetTx.revision + 1,
+                aiReasoning = "${targetTx.aiReasoning} [用户确认关联组合支付分摊来源]"
+            )
+            val revertedSplit = splitTx.copy(
+                status = TxStatus.REVERTED,
+                updatedAtMs = now,
+                revision = splitTx.revision + 1
+            )
+            val movedLinks = splitPaired.map { (src, _) ->
+                TransactionSourceLink(
+                    transactionId = updatedTarget.id,
+                    sourceId = src.id,
+                    linkRole = SourceLinkRole.SPLIT_FUNDING,
+                    candidateId = partCandidateId
+                )
+            }
+            val priorLinks = targetPaired.map { it.second } + splitPaired.map { it.second }
+            val change = TransactionChange(
+                opType = ChangeOpType.MERGE,
+                affectedTxIds = listOf(targetTx.id, splitTx.id),
+                beforeRevisions = mapOf(targetTx.id to targetTx.revision, splitTx.id to splitTx.revision),
+                afterRevisions = mapOf(targetTx.id to updatedTarget.revision, splitTx.id to revertedSplit.revision),
+                inversePayloadJson = JSONObject().apply {
+                    put("transactions", JSONArray().apply {
+                        put(BackupCodec.txToJson(targetTx))
+                        put(BackupCodec.txToJson(splitTx))
+                    })
+                    put("restoreLinksTxIds", JSONArray().apply {
+                        put(targetTx.id)
+                        put(splitTx.id)
+                    })
+                    put("restoreLinks", JSONArray().apply {
+                        for (l in priorLinks) {
+                            put(JSONObject().apply {
+                                put("transactionId", l.transactionId)
+                                put("sourceId", l.sourceId)
+                                put("linkRole", l.linkRole.name)
+                                put("candidateId", l.candidateId ?: JSONObject.NULL)
+                            })
+                        }
+                    })
+                }.toString(),
+                createdAtMs = now
+            )
+
+            store.deleteLinksForTransaction(splitTx.id)
+            store.saveTransactionBundle(
+                transactions = listOf(updatedTarget, revertedSplit),
+                sources = emptyList(),
+                links = movedLinks,
+                change = change
+            )
+            updatedTarget to change
+        }
+
+        if (res != null) {
+            store.addLog("SPLIT_LINK", "用户已将待核对分摊记录手动关联至组合支付主单(${compositeTxId.take(8)})")
             notifyChanged()
         }
         res
@@ -2063,7 +2249,10 @@ class LedgerEngine(
             )
         }
 
-        // Split-funding late bank alert link: if this is an EXPENSE matching an unlinked SPLIT_PART on an existing composite transaction, attach source instead of creating a duplicate!
+        // Split-funding late bank alert link: ONLY auto-link as SPLIT_FUNDING when both sides share a
+        // non-blank strong transaction/order ID (externalId). Without a shared strong ID, NEVER swallow:
+        // keep as an independent transaction and only hint NEEDS_REVIEW if merchants do not conflict.
+        var splitReviewCandidate: Transaction? = null
         if (ai.direction == TxDirection.EXPENSE && ai.amountMinor > 0L && payload.splitParts.isEmpty() && sources.size == 1) {
             val matchedComposite = store.findRecentSplitFundedCandidate(
                 partAmountMinor = ai.amountMinor,
@@ -2074,52 +2263,67 @@ class LedgerEngine(
             if (matchedComposite != null) {
                 val (existingTx, compositeSrc) = matchedComposite
                 val bankSrc = sources.single()
-                val partCand = compositeSrc.amountCandidates.firstOrNull {
-                    it.role == AmountRole.SPLIT_PART && it.currency == ai.currency && it.amountMinor == ai.amountMinor
+                val existingSources = store.listSourcesForTransaction(existingTx.id).map { it.first }
+                val hasSharedStrongId = !bankSrc.externalId.isNullOrBlank() &&
+                    existingSources.any { !it.externalId.isNullOrBlank() && it.externalId == bankSrc.externalId }
+                if (hasSharedStrongId) {
+                    val partCand = compositeSrc.amountCandidates.firstOrNull {
+                        it.role == AmountRole.SPLIT_PART && it.currency == ai.currency && it.amountMinor == ai.amountMinor
+                    }
+                    val updatedChannels = (existingTx.sourceChannels + bankSrc.appName).distinct()
+                    val updatedTx = existingTx.copy(
+                        sourceChannels = updatedChannels,
+                        mergedNotifications = existingTx.mergedNotifications + 1,
+                        updatedAtMs = now,
+                        revision = existingTx.revision + 1,
+                        aiReasoning = "${existingTx.aiReasoning} [已关联组合支付银行分摊来源:${bankSrc.appName}]"
+                    )
+                    val newLink = TransactionSourceLink(
+                        transactionId = updatedTx.id,
+                        sourceId = bankSrc.id,
+                        linkRole = SourceLinkRole.SPLIT_FUNDING,
+                        candidateId = partCand?.candidateId
+                    )
+                    val existingLinks = store.listSourcesForTransaction(existingTx.id).map { it.second }
+                    val change = TransactionChange(
+                        opType = ChangeOpType.MERGE,
+                        affectedTxIds = listOf(existingTx.id),
+                        beforeRevisions = mapOf(existingTx.id to existingTx.revision),
+                        afterRevisions = mapOf(existingTx.id to updatedTx.revision),
+                        inversePayloadJson = JSONObject().apply {
+                            put("transactions", JSONArray().put(BackupCodec.txToJson(existingTx)))
+                            put("restoreLinks", JSONArray().apply {
+                                for (l in existingLinks) {
+                                    put(JSONObject().apply {
+                                        put("transactionId", l.transactionId)
+                                        put("sourceId", l.sourceId)
+                                        put("linkRole", l.linkRole.name)
+                                        put("candidateId", l.candidateId ?: JSONObject.NULL)
+                                    })
+                                }
+                            })
+                        }.toString(),
+                        createdAtMs = now
+                    )
+                    store.saveTransactionBundle(
+                        transactions = listOf(updatedTx),
+                        sources = listOf(bankSrc),
+                        links = listOf(newLink),
+                        change = change
+                    )
+                    store.addLog("SPLIT_LINK", "银行分摊扣款 ${MoneyMath.formatUnsignedMinor(ai.amountMinor, ai.currency, ai.scale)} 已关联到组合支付主单(${updatedTx.id.take(8)})，未重复记账")
+                    return listOf(updatedTx)
+                } else {
+                    val incomingConcrete = !isAcquirerOrBankGenericMerchant(ai.merchant)
+                    val existingConcrete = !isAcquirerOrBankGenericMerchant(existingTx.merchant)
+                    val merchantConflict = incomingConcrete && existingConcrete &&
+                        !ai.merchant.contains(existingTx.merchant) && !existingTx.merchant.contains(ai.merchant)
+                    val strongIdConflict = !bankSrc.externalId.isNullOrBlank() &&
+                        existingSources.any { !it.externalId.isNullOrBlank() && it.externalId != bankSrc.externalId }
+                    if (!merchantConflict && !strongIdConflict) {
+                        splitReviewCandidate = existingTx
+                    }
                 }
-                val updatedChannels = (existingTx.sourceChannels + bankSrc.appName).distinct()
-                val updatedTx = existingTx.copy(
-                    sourceChannels = updatedChannels,
-                    mergedNotifications = existingTx.mergedNotifications + 1,
-                    updatedAtMs = now,
-                    revision = existingTx.revision + 1,
-                    aiReasoning = "${existingTx.aiReasoning} [已关联组合支付银行分摊来源:${bankSrc.appName}]"
-                )
-                val newLink = TransactionSourceLink(
-                    transactionId = updatedTx.id,
-                    sourceId = bankSrc.id,
-                    linkRole = SourceLinkRole.SPLIT_FUNDING,
-                    candidateId = partCand?.candidateId
-                )
-                val existingLinks = store.listSourcesForTransaction(existingTx.id).map { it.second }
-                val change = TransactionChange(
-                    opType = ChangeOpType.MERGE,
-                    affectedTxIds = listOf(existingTx.id),
-                    beforeRevisions = mapOf(existingTx.id to existingTx.revision),
-                    afterRevisions = mapOf(existingTx.id to updatedTx.revision),
-                    inversePayloadJson = JSONObject().apply {
-                        put("transactions", JSONArray().put(BackupCodec.txToJson(existingTx)))
-                        put("restoreLinks", JSONArray().apply {
-                            for (l in existingLinks) {
-                                put(JSONObject().apply {
-                                    put("transactionId", l.transactionId)
-                                    put("sourceId", l.sourceId)
-                                    put("linkRole", l.linkRole.name)
-                                    put("candidateId", l.candidateId ?: JSONObject.NULL)
-                                })
-                            }
-                        })
-                    }.toString(),
-                    createdAtMs = now
-                )
-                store.saveTransactionBundle(
-                    transactions = listOf(updatedTx),
-                    sources = listOf(bankSrc),
-                    links = listOf(newLink),
-                    change = change
-                )
-                store.addLog("SPLIT_LINK", "银行分摊扣款 ${MoneyMath.formatUnsignedMinor(ai.amountMinor, ai.currency, ai.scale)} 已关联到组合支付主单(${updatedTx.id.take(8)})，未重复记账")
-                return listOf(updatedTx)
             }
         }
 
@@ -2137,6 +2341,34 @@ class LedgerEngine(
         var relatedTxId: String? = null
         var mirrorChangeToSave: TransactionChange? = null
         var mirrorUpdatedTx: Transaction? = null
+
+        if (status == TxStatus.RECORDED && splitReviewCandidate != null) {
+            status = TxStatus.NEEDS_REVIEW
+            relatedTxId = splitReviewCandidate.id
+            reasoning = "$reasoning [2分钟内存在同额组合支付分摊项，缺乏共同强单号已保留独立账单并标记待核对]"
+            store.addLog("CROSS_CHANNEL_REVIEW", "2分钟内存在同额组合支付分摊候选，已保留独立账单待核对")
+        }
+
+        // Cross-channel 2-minute review hint (NEVER silently swallows an independent transaction):
+        // Keeps the new transaction as an independent ledger row and flags NEEDS_REVIEW + relatedTxId
+        // so the user can explicitly confirm merge or keep both independent.
+        if (status == TxStatus.RECORDED &&
+            (direction == TxDirection.EXPENSE || direction == TxDirection.INCOME || direction == TxDirection.REFUND) &&
+            ai.amountMinor > 0L &&
+            payload.splitParts.isEmpty()
+        ) {
+            val reviewCand = findCrossChannelReviewCandidate(
+                payload = payload,
+                ai = ai,
+                sources = sources
+            )
+            if (reviewCand != null) {
+                status = TxStatus.NEEDS_REVIEW
+                relatedTxId = reviewCand.id
+                reasoning = "$reasoning [2分钟内存在同额跨渠道记录，已保留独立账单并标记待核对，可在详情页一键合并或保留为独立消费]"
+                store.addLog("CROSS_CHANNEL_REVIEW", "2分钟内存在同额跨渠道候选，已保留独立账单待核对")
+            }
+        }
 
         // Strict mirror transfer netting: requires explicit transfer semantics, distinct own card tails, AND UNIQUE candidate!
         if (status == TxStatus.RECORDED &&
@@ -2234,9 +2466,11 @@ class LedgerEngine(
             }
         }
 
-        // Refund matching (both normal order and refund-before-expense out-of-order back-linking)
+        // Refund matching (both normal order and refund-before-expense out-of-order back-linking).
+        // When status == NEEDS_REVIEW (e.g. awaiting explicit merge with an earlier bank INCOME),
+        // preserve relatedTxId pointing to the review candidate; expense linkage is restored on merge.
         var backLinkedRefund: Transaction? = null
-        if (direction == TxDirection.REFUND && ai.amountMinor > 0L) {
+        if (direction == TxDirection.REFUND && status == TxStatus.RECORDED && ai.amountMinor > 0L) {
             val matched = store.findRecentExpenseForRefund(
                 amountMinor = ai.amountMinor,
                 currency = ai.currency,
@@ -2725,12 +2959,13 @@ class LedgerEngine(
                 (group.roughDirection == "IN" && clue.roughDirection == "REFUND")
             if (!sameDir) continue
 
-            // Check composite split-part match inside buffer (e.g., 25元 composite + 15元 bank alert)
+            // Check composite split-part match inside buffer ONLY when both sides share a non-blank strong externalId
             val isSplitPartMatch = gAmt > amountMinor && clue.raw.appPackage !in group.clues.map { it.raw.appPackage } &&
                 group.clues.any { prior ->
-                    prior.splitPartIds.any { sid ->
-                        prior.candidates.any { it.candidateId == sid && it.amountMinor == amountMinor && it.currency == clue.currency }
-                    }
+                    hasTrustedBufferCorrelation(prior, clue) &&
+                        prior.splitPartIds.any { sid ->
+                            prior.candidates.any { it.candidateId == sid && it.amountMinor == amountMinor && it.currency == clue.currency }
+                        }
                 }
             if (isSplitPartMatch) {
                 return group
@@ -2768,15 +3003,184 @@ class LedgerEngine(
                                 abs(prior.raw.timestampMs - clue.raw.timestampMs) <= 3_000L &&
                                 prior.raw.content == clue.raw.content))
                 }
-                if (clue.raw.appPackage !in existingApps ||
-                    (clue.raw.appPackage to clue.raw.sourceType) !in existingSources ||
-                    isSameAppNearDuplicate
-                ) {
+                val isSameAppDiffSource = clue.raw.appPackage in existingApps &&
+                    (clue.raw.appPackage to clue.raw.sourceType) !in existingSources
+                val isCrossAppWithTrustedCorrelation = clue.raw.appPackage !in existingApps &&
+                    group.clues.any { prior -> hasTrustedBufferCorrelation(prior, clue) }
+                if (isCrossAppWithTrustedCorrelation || isSameAppDiffSource || isSameAppNearDuplicate) {
                     return group
                 }
             }
         }
         return null
+    }
+
+    private enum class ChannelRole {
+        PAYMENT_APP,
+        BANK_APP,
+        SMS,
+        OTHER
+    }
+
+    private fun classifyChannelRole(appPackage: String, appName: String, sourceType: String): ChannelRole {
+        val pkg = appPackage.lowercase(java.util.Locale.US)
+        val name = appName.trim()
+        if (sourceType == "sms" || name.contains("短信") || pkg.contains("mms") || pkg.contains("messaging") || pkg == "sms") {
+            return ChannelRole.SMS
+        }
+        if (appPackage == ScreenBillParser.PKG_WECHAT ||
+            appPackage == ScreenBillParser.PKG_ALIPAY ||
+            appPackage == "com.unionpay" ||
+            name.contains("微信") || name.contains("支付宝") || name.contains("云闪付")
+        ) {
+            return ChannelRole.PAYMENT_APP
+        }
+        if (name.contains("银行") || name.contains("建行") || name.contains("工行") || name.contains("农行") ||
+            name.contains("招行") || name.contains("中行") || name.contains("交行") || name.contains("邮储") ||
+            pkg.contains("ccb") || pkg.contains("icbc") || pkg.contains("cmb") || pkg.contains("abchina") ||
+            pkg.contains("chinamworld") || pkg.contains("boc") || pkg.contains("bank")
+        ) {
+            return ChannelRole.BANK_APP
+        }
+        return ChannelRole.OTHER
+    }
+
+    private fun isCrossChannelCompatible(
+        aPkg: String,
+        aSourceType: String,
+        aRole: ChannelRole,
+        bPkg: String,
+        bSourceType: String,
+        bRole: ChannelRole
+    ): Boolean {
+        // Never merge WeChat with Alipay
+        if ((aPkg == ScreenBillParser.PKG_WECHAT && bPkg == ScreenBillParser.PKG_ALIPAY) ||
+            (aPkg == ScreenBillParser.PKG_ALIPAY && bPkg == ScreenBillParser.PKG_WECHAT)
+        ) {
+            return false
+        }
+        // Same payment app: allow Accessibility screen capture <-> Notification corroboration
+        if (aPkg == bPkg && aRole == ChannelRole.PAYMENT_APP && aSourceType != bSourceType) {
+            return true
+        }
+        // Distinct channel roles across Payment App, Bank App, and Bank SMS
+        val isFinancialTriple = setOf(ChannelRole.PAYMENT_APP, ChannelRole.BANK_APP, ChannelRole.SMS)
+        if (aRole != bRole && aRole in isFinancialTriple && bRole in isFinancialTriple) {
+            return true
+        }
+        return false
+    }
+
+    private fun isAcquirerOrBankGenericMerchant(merchant: String): Boolean {
+        val m = merchant.trim().trimStart('-', '+')
+        if (isGenericMerchantName(m)) return true
+        val acquirerHints = listOf(
+            "网络科技", "支付科技", "支付服务", "清算", "银联商务", "拉卡拉", "收钱吧",
+            "通联", "财付通", "好付", "快捷支付", "网上银行", "银行卡", "支出", "消费"
+        )
+        return acquirerHints.any { m.contains(it) }
+    }
+
+    private fun isMoreSpecificPaymentMethod(existing: String, incoming: String): Boolean {
+        val inc = incoming.trim()
+        if (inc.isBlank() || inc == "未知" || inc == "其他" || inc == "短信") return false
+        val ext = existing.trim()
+        val incHasTail = extractOwnCardTail(inc) != null
+        val extHasTail = extractOwnCardTail(ext) != null
+        if (incHasTail && !extHasTail) return true
+        if (ext.isBlank() || ext == "未知" || ext == "其他" || ext == "支付宝" || ext == "微信" || ext == "花呗") {
+            return inc != "花呗"
+        }
+        return false
+    }
+
+    /**
+     * Requires a shared non-blank strong transaction/order ID (externalId) before auto-merging
+     * two different apps inside the short dedup buffer.
+     * Shared card tails or payment-gateway names (e.g. 支付宝/财付通) are NOT unique per transaction
+     * and therefore NEVER trigger silent buffer merging; they only participate in post-commit
+     * NEEDS_REVIEW candidate matching for explicit user confirmation.
+     */
+    private fun hasTrustedBufferCorrelation(a: ParsedClue, b: ParsedClue): Boolean {
+        return !a.raw.externalId.isNullOrBlank() && a.raw.externalId == b.raw.externalId
+    }
+
+    private fun findCrossChannelReviewCandidate(
+        payload: MergedPayload,
+        ai: AiParseResult,
+        sources: List<TransactionSource>
+    ): Transaction? {
+        val recent = store.findBackfillCandidates(
+            amountMinor = ai.amountMinor,
+            currency = ai.currency,
+            sinceMs = payload.createdAtMs - CROSS_CHANNEL_DEDUP_WINDOW_MS,
+            untilMs = payload.createdAtMs + CROSS_CHANNEL_DEDUP_WINDOW_MS
+        )
+        if (recent.isEmpty()) return null
+
+        val incomingExternalIds = sources.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }.toSet()
+        val incomingTail = extractOwnCardTail(ai.paymentMethod, payload.sanitizedText)
+        val incomingRoles = sources.map { Triple(it.appPackage, it.sourceType, classifyChannelRole(it.appPackage, it.appName, it.sourceType)) }
+        val incomingMerchantConcrete = !isAcquirerOrBankGenericMerchant(ai.merchant)
+
+        val qualified = recent.filter { cand ->
+            val sameDir = cand.direction == ai.direction ||
+                (cand.direction == TxDirection.REFUND && ai.direction == TxDirection.INCOME) ||
+                (cand.direction == TxDirection.INCOME && ai.direction == TxDirection.REFUND)
+            if (!sameDir) return@filter false
+            if (abs(payload.createdAtMs - cand.occurredAtMs) > CROSS_CHANNEL_DEDUP_WINDOW_MS) return@filter false
+
+            // Two explicitly distinct concrete merchants (neither is generic/acquirer) are independent purchases!
+            val candMerchantConcrete = !isAcquirerOrBankGenericMerchant(cand.merchant)
+            if (incomingMerchantConcrete && candMerchantConcrete &&
+                !ai.merchant.contains(cand.merchant) && !cand.merchant.contains(ai.merchant)
+            ) {
+                return@filter false
+            }
+
+            val existingSources = store.listSourcesForTransaction(cand.id).map { it.first }
+            val existingExternalIds = existingSources.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }.toSet()
+            if (incomingExternalIds.isNotEmpty() && existingExternalIds.isNotEmpty() &&
+                incomingExternalIds.intersect(existingExternalIds).isEmpty()
+            ) {
+                return@filter false
+            }
+
+            val candTail = extractOwnCardTail(cand.paymentMethod, cand.sanitizedText)
+            if (incomingTail != null && candTail != null && incomingTail != candTail) {
+                return@filter false
+            }
+
+            // Reject if existing tx already has a source from the exact same (appPackage, sourceType) channel
+            val existingAppSourceKeys = existingSources.map { it.appPackage to it.sourceType }.toSet()
+            if (sources.any { (it.appPackage to it.sourceType) in existingAppSourceKeys }) {
+                return@filter false
+            }
+
+            // Reject WeChat <-> Alipay conflict
+            val hasWeChatAlipayConflict = existingSources.any { es ->
+                sources.any { inc ->
+                    (es.appPackage == ScreenBillParser.PKG_WECHAT && inc.appPackage == ScreenBillParser.PKG_ALIPAY) ||
+                        (es.appPackage == ScreenBillParser.PKG_ALIPAY && inc.appPackage == ScreenBillParser.PKG_WECHAT)
+                }
+            }
+            if (hasWeChatAlipayConflict) return@filter false
+
+            val existingRoles = if (existingSources.isNotEmpty()) {
+                existingSources.map { Triple(it.appPackage, it.sourceType, classifyChannelRole(it.appPackage, it.appName, it.sourceType)) }
+            } else {
+                cand.sourceChannels.map { ch -> Triple("", "notification", classifyChannelRole("", ch, "notification")) }
+            }
+
+            existingRoles.any { (ePkg, eType, eRole) ->
+                incomingRoles.any { (iPkg, iType, iRole) ->
+                    isCrossChannelCompatible(ePkg, eType, eRole, iPkg, iType, iRole)
+                }
+            }
+        }
+
+        // Return closest candidate to hint user review; never auto-swallow!
+        return qualified.minByOrNull { abs(it.occurredAtMs - payload.createdAtMs) }
     }
 
     private fun extractOwnCardTail(paymentMethod: String, fallbackText: String = ""): String? {
@@ -2789,6 +3193,7 @@ class LedgerEngine(
 
     companion object {
         private const val BILL_RECONCILE_WINDOW_MS = 180_000L
+        private const val CROSS_CHANNEL_DEDUP_WINDOW_MS = 120_000L
 
         // Consumer/e-commerce/food/ride platforms are strictly separated from financial settlement channels
         // (WeChat, Alipay, UnionPay, DCEP, Banks, SMS): they must never generate cash INCOME from promo pushes.

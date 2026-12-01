@@ -377,13 +377,23 @@
 
         <!-- 可折叠技术来源与撤销操作 -->
         <Button
+            android:id="@+id/btnDetailUndoLast"
+            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+            android:layout_width="match_parent"
+            android:layout_height="36dp"
+            android:layout_marginTop="8dp"
+            android:text="撤销上次操作"
+            android:textSize="12sp"
+            android:visibility="gone" />
+
+        <Button
             android:id="@+id/btnToggleSources"
             style="@style/Widget.MaterialComponents.Button.TextButton"
             android:layout_width="match_parent"
             android:layout_height="36dp"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="4dp"
             android:gravity="start|center_vertical"
-            android:text="展开来源证据与撤销操作 ▾"
+            android:text="展开来源证据 ▾"
             android:textSize="12sp" />
 
         <LinearLayout
@@ -417,18 +427,6 @@
                     android:layout_weight="1"
                     android:paddingHorizontal="4dp"
                     android:text="拆分误合并"
-                    android:textSize="11sp"
-                    android:visibility="gone" />
-
-                <Button
-                    android:id="@+id/btnDetailUndoLast"
-                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                    android:layout_width="0dp"
-                    android:layout_height="34dp"
-                    android:layout_marginEnd="6dp"
-                    android:layout_weight="1"
-                    android:paddingHorizontal="4dp"
-                    android:text="撤销上次操作"
                     android:textSize="11sp"
                     android:visibility="gone" />
 

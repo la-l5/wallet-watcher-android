@@ -28,6 +28,7 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -52,6 +53,7 @@ import com.walletwatcher.app.core.BillImportException
 import com.walletwatcher.app.core.BillImportReport
 import com.walletwatcher.app.core.BillPasswordRequiredException
 import com.walletwatcher.app.core.BillWrongPasswordException
+import com.walletwatcher.app.core.DiagnosticEnvSnapshot
 import com.walletwatcher.app.core.EditTransactionResult
 import com.walletwatcher.app.core.ExternalIntentGuard
 import com.walletwatcher.app.core.ExternalPayloadKind
@@ -233,7 +235,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val pickOcrImagesLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
+        ActivityResultContracts.PickMultipleVisualMedia(OcrBudgetConfig.MAX_BATCH_IMAGES)
     ) { uris ->
         if (uris.isNullOrEmpty()) return@registerForActivityResult
         val capped = uris.distinct().take(OcrBudgetConfig.MAX_BATCH_IMAGES)
@@ -411,7 +413,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         btnQuickOcrImport.setOnClickListener {
-            pickOcrImagesLauncher.launch(arrayOf("image/*"))
+            pickOcrImagesLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
         }
         btnQuickImportBill.setOnClickListener {
             launchOfficialBillPicker()
@@ -422,14 +426,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnCopySamples).setOnClickListener {
-            screenScope.launch {
-                val text = app.engine.exportSanitizedDebugSamples()
-                withContext(Dispatchers.Main) {
-                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("wallet_samples", text))
-                    Toast.makeText(this@MainActivity, "已复制交易诊断摘要", Toast.LENGTH_LONG).show()
-                }
-            }
+            showDiagnosticPreviewAndExportDialog()
         }
 
         findViewById<Button>(R.id.btnClearAll).setOnClickListener {
@@ -438,11 +435,74 @@ class MainActivity : AppCompatActivity() {
                 .setMessage("仅清空账单、来源证据、内存缓冲和抓包日志，不会清空个人档案和设置。")
                 .setPositiveButton("清空") { _, _ ->
                     app.appScope.launch {
+                        app.diagnosticLogs.clear()
                         app.engine.clearAllData()
                     }
                 }
                 .setNegativeButton("取消", null)
                 .show()
+        }
+    }
+
+    private fun showDiagnosticPreviewAndExportDialog() {
+        screenScope.launch {
+            val allTxs = app.engine.store.listTransactions(limit = 500)
+                .filter { it.status != TxStatus.REVERTED }
+            val env = DiagnosticEnvSnapshot(
+                versionName = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE,
+                androidSdk = Build.VERSION.SDK_INT,
+                manufacturer = Build.MANUFACTURER.orEmpty(),
+                model = Build.MODEL.orEmpty(),
+                listenerConnected = app.isListenerConnected,
+                accessibilityConnected = app.isAccessibilityConnected,
+                ignoringBatteryOpt = app.isIgnoringBatteryOptimizations(),
+                aiMode = app.engine.aiConfig.mode,
+                totalActiveTx = allTxs.count { it.status == TxStatus.RECORDED || it.status == TxStatus.NEEDS_REVIEW },
+                needsReviewTx = allTxs.count { it.status == TxStatus.NEEDS_REVIEW },
+                ignoredTx = allTxs.count { it.status == TxStatus.IGNORED },
+                lastExitReason = app.getLastReadableExitReason()
+            )
+            val bundleText = app.diagnosticLogs.formatDiagnosticBundle(
+                env = env,
+                txSamples = app.engine.exportSanitizedDebugSamples(limit = 40),
+                auditLogs = app.engine.store.listLogs(limit = 40)
+            )
+            withContext(Dispatchers.Main) {
+                if (isDestroyed || isFinishing) return@withContext
+                val pad = (14 * resources.displayMetrics.density).toInt()
+                val tv = TextView(this@MainActivity).apply {
+                    text = bundleText
+                    textSize = 11f
+                    setTextIsSelectable(true)
+                    setPadding(pad, pad / 2, pad, pad / 2)
+                }
+                val scroll = ScrollView(this@MainActivity).apply {
+                    addView(tv)
+                }
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("脱敏诊断包预览（导出前核对）")
+                    .setView(scroll)
+                    .setPositiveButton("一键复制") { _, _ ->
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("wallet_watcher_diag", bundleText))
+                        Toast.makeText(this@MainActivity, "已复制脱敏诊断包，可直接粘贴排查", Toast.LENGTH_LONG).show()
+                    }
+                    .setNeutralButton("系统分享") { _, _ ->
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "Wallet Watcher 脱敏诊断包 (${BuildConfig.VERSION_NAME})")
+                            putExtra(Intent.EXTRA_TEXT, bundleText)
+                        }
+                        runCatching {
+                            startActivity(Intent.createChooser(shareIntent, "分享脱敏诊断包"))
+                        }.onFailure {
+                            Toast.makeText(this@MainActivity, "无可用分享应用，请使用一键复制", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    .setNegativeButton("关闭", null)
+                    .show()
+            }
         }
     }
 
@@ -886,7 +946,7 @@ class MainActivity : AppCompatActivity() {
         val timeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
         var currentTx = initialTx
         var currentSourceCount = 0
-        var currentMergeCandidate: Transaction? = null
+        var currentMergeAction: LedgerEngine.DetailMergeAction? = null
         var sourcesExpanded = false
 
         fun updateRememberCheckboxState(merchantInput: String) {
@@ -913,11 +973,11 @@ class MainActivity : AppCompatActivity() {
             sources: List<Pair<TransactionSource, TransactionSourceLink>>,
             latestChange: TransactionChange?,
             syncInputs: Boolean,
-            mergeCandidate: Transaction? = currentMergeCandidate
+            mergeAction: LedgerEngine.DetailMergeAction? = currentMergeAction
         ) {
             currentTx = tx
             currentSourceCount = sources.size
-            currentMergeCandidate = mergeCandidate
+            currentMergeAction = mergeAction
             val sign = when (tx.direction) {
                 TxDirection.EXPENSE -> "-"
                 TxDirection.INCOME -> "+"
@@ -965,22 +1025,21 @@ class MainActivity : AppCompatActivity() {
             if (tx.status == TxStatus.NEEDS_REVIEW) {
                 bannerDetailReview.visibility = View.VISIBLE
                 tvDetailReviewHint.text = "待核对：${tx.aiReasoning.ifBlank { "请核对金额、商户与分类" }}"
-                val canMerge = tx.aiModeUsed == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL &&
-                    mergeCandidate != null &&
-                    mergeCandidate.id != tx.id &&
-                    mergeCandidate.status != TxStatus.REVERTED &&
-                    mergeCandidate.amountMinor == tx.amountMinor &&
-                    mergeCandidate.currency == tx.currency &&
-                    (tx.direction == mergeCandidate.direction ||
-                        (tx.direction == TxDirection.INCOME && mergeCandidate.direction == TxDirection.REIMBURSEMENT_OFFSET) ||
-                        (tx.direction == TxDirection.REIMBURSEMENT_OFFSET && mergeCandidate.direction == TxDirection.INCOME))
-                if (canMerge) {
-                    btnMergeIntoCandidate.visibility = View.VISIBLE
-                    btnMergeIntoCandidate.text = "合并回填「${mergeCandidate!!.merchant.take(8)}」"
-                    btnConfirmReviewed.text = "保留为独立消费"
-                } else {
-                    btnMergeIntoCandidate.visibility = View.GONE
-                    btnConfirmReviewed.text = "确认无误"
+                when (mergeAction) {
+                    is LedgerEngine.DetailMergeAction.EqualMerge -> {
+                        btnMergeIntoCandidate.visibility = View.VISIBLE
+                        btnMergeIntoCandidate.text = "合并回填「${mergeAction.target.merchant.take(8)}」"
+                        btnConfirmReviewed.text = "保留为独立消费"
+                    }
+                    is LedgerEngine.DetailMergeAction.SplitFundingLink -> {
+                        btnMergeIntoCandidate.visibility = View.VISIBLE
+                        btnMergeIntoCandidate.text = "关联为「${mergeAction.target.merchant.take(8)}」分摊"
+                        btnConfirmReviewed.text = "保留为独立消费"
+                    }
+                    null -> {
+                        btnMergeIntoCandidate.visibility = View.GONE
+                        btnConfirmReviewed.text = "确认无误"
+                    }
                 }
             } else {
                 bannerDetailReview.visibility = View.GONE
@@ -1029,26 +1088,26 @@ class MainActivity : AppCompatActivity() {
                                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
                                 val refreshedChange = app.engine.store.listChanges(30)
                                     .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
-                                val refreshedCand = refreshed?.relatedTxId?.let { app.engine.store.getTransaction(it) }
+                                val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                                 withContext(Dispatchers.Main) {
                                     if (isDestroyed || isFinishing || !sheet.isShowing) return@withContext
                                     when (res) {
                                         is EditTransactionResult.Updated -> {
                                             if (refreshed != null) {
-                                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeCandidate = refreshedCand)
+                                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
                                             }
                                             val msg = if (res.ruleSaved) "已改为「$cat」并记住该商户规则" else "已改为「$cat」"
                                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                         }
                                         is EditTransactionResult.RuleOnlySaved -> {
                                             if (refreshed != null) {
-                                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeCandidate = refreshedCand)
+                                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
                                             }
                                             Toast.makeText(this@MainActivity, "已记住该商户分类规则：「$cat」", Toast.LENGTH_SHORT).show()
                                         }
                                         is EditTransactionResult.RevisionConflict -> {
                                             if (refreshed != null) {
-                                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeCandidate = refreshedCand)
+                                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeAction = refreshedAction)
                                             }
                                             Toast.makeText(this@MainActivity, "该账单已在后台更新，已刷新最新内容，请重新操作", Toast.LENGTH_SHORT).show()
                                         }
@@ -1133,10 +1192,28 @@ class MainActivity : AppCompatActivity() {
             btnDetailSplitMerged.visibility = if (!tx.legacyMissingSources && sources.size >= 2) View.VISIBLE else View.GONE
             if (latestChange != null) {
                 btnDetailUndoLast.visibility = View.VISIBLE
-                btnDetailUndoLast.text = "撤销上次(${latestChange.opType.name})"
+                val opLabel = when (latestChange.opType.name) {
+                    "OCR_CREATE" -> "撤回本次识图入账"
+                    "OCR_MERGE" -> "撤销识图合并"
+                    "EDIT" -> "撤销上次编辑"
+                    "IGNORE" -> "撤销忽略"
+                    "RESTORE" -> "撤销恢复"
+                    "SPLIT" -> "撤销拆分"
+                    "OFFICIAL_MERGE" -> "撤销账单合并"
+                    else -> "撤销上次操作(${latestChange.opType.name})"
+                }
+                btnDetailUndoLast.text = opLabel
                 btnDetailUndoLast.setOnClickListener {
                     app.appScope.launch {
                         val ok = app.engine.undoChange(latestChange.opId)
+                        app.diagnosticLogs.record(
+                            category = "USER_OP",
+                            action = "UNDO",
+                            fields = mapOf(
+                                "opType" to latestChange.opType.name,
+                                "outcome" to if (ok) "OK" else "STALE_REV"
+                            )
+                        )
                         withContext(Dispatchers.Main) {
                             if (isDestroyed || isFinishing) return@withContext
                             Toast.makeText(
@@ -1157,18 +1234,30 @@ class MainActivity : AppCompatActivity() {
         btnDetailClose.setOnClickListener { sheet.dismiss() }
 
         btnMergeIntoCandidate.setOnClickListener {
-            val candidate = currentMergeCandidate ?: return@setOnClickListener
+            val action = currentMergeAction ?: return@setOnClickListener
             app.appScope.launch {
-                val merged = app.engine.mergeOfficialBillIntoTransaction(
-                    billTxId = currentTx.id,
-                    targetTxId = candidate.id,
-                    expectedBillRevision = currentTx.revision,
-                    expectedTargetRevision = candidate.revision
-                )
+                val merged = when (action) {
+                    is LedgerEngine.DetailMergeAction.EqualMerge -> app.engine.mergeOfficialBillIntoTransaction(
+                        billTxId = currentTx.id,
+                        targetTxId = action.target.id,
+                        expectedBillRevision = currentTx.revision,
+                        expectedTargetRevision = action.target.revision
+                    )
+                    is LedgerEngine.DetailMergeAction.SplitFundingLink -> app.engine.linkSplitFundingCandidate(
+                        splitTxId = currentTx.id,
+                        compositeTxId = action.target.id,
+                        expectedSplitRevision = currentTx.revision,
+                        expectedCompositeRevision = action.target.revision
+                    )
+                }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
                     if (merged != null) {
-                        Toast.makeText(this@MainActivity, "已合并回填既有账单并完成去重", Toast.LENGTH_SHORT).show()
+                        val toastMsg = when (action) {
+                            is LedgerEngine.DetailMergeAction.EqualMerge -> "已合并回填既有账单并完成去重"
+                            is LedgerEngine.DetailMergeAction.SplitFundingLink -> "已关联为组合支付分摊来源，不重复计入支出"
+                        }
+                        Toast.makeText(this@MainActivity, toastMsg, Toast.LENGTH_SHORT).show()
                         sheet.dismiss()
                     } else {
                         Toast.makeText(this@MainActivity, "合并失败（相关账单可能已被修改，请重新打开）", Toast.LENGTH_SHORT).show()
@@ -1188,19 +1277,19 @@ class MainActivity : AppCompatActivity() {
                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
                 val refreshedChange = app.engine.store.listChanges(30)
                     .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
-                val refreshedCand = refreshed?.relatedTxId?.let { app.engine.store.getTransaction(it) }
+                val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
                     when (res) {
                         is EditTransactionResult.Updated -> {
                             if (refreshed != null && sheet.isShowing) {
-                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeCandidate = refreshedCand)
+                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
                             }
                             Toast.makeText(this@MainActivity, "已确认核对无误", Toast.LENGTH_SHORT).show()
                         }
                         is EditTransactionResult.RevisionConflict -> {
                             if (refreshed != null && sheet.isShowing) {
-                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeCandidate = refreshedCand)
+                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeAction = refreshedAction)
                             }
                             Toast.makeText(this@MainActivity, "该账单已在后台更新，已刷新最新内容", Toast.LENGTH_SHORT).show()
                         }
@@ -1230,19 +1319,19 @@ class MainActivity : AppCompatActivity() {
                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
                 val refreshedChange = app.engine.store.listChanges(30)
                     .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
-                val refreshedCand = refreshed?.relatedTxId?.let { app.engine.store.getTransaction(it) }
+                val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
                     when (res) {
                         is EditTransactionResult.Updated -> {
                             if (refreshed != null && sheet.isShowing) {
-                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeCandidate = refreshedCand)
+                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
                             }
                             Toast.makeText(this@MainActivity, "已保存商户与摘要", Toast.LENGTH_SHORT).show()
                         }
                         is EditTransactionResult.RevisionConflict -> {
                             if (refreshed != null && sheet.isShowing) {
-                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeCandidate = refreshedCand)
+                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeAction = refreshedAction)
                             }
                             Toast.makeText(this@MainActivity, "该账单已在后台更新，已刷新最新内容，请重试", Toast.LENGTH_SHORT).show()
                         }
@@ -1316,13 +1405,13 @@ class MainActivity : AppCompatActivity() {
                 val refreshedSources = app.engine.store.listSourcesForTransaction(currentTx.id)
                 val refreshedChange = app.engine.store.listChanges(30)
                     .firstOrNull { currentTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
-                val refreshedCand = refreshed?.relatedTxId?.let { app.engine.store.getTransaction(it) }
+                val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
                     when (res) {
                         is EditTransactionResult.Updated -> {
                             if (refreshed != null && sheet.isShowing) {
-                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeCandidate = refreshedCand)
+                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
                             }
                             Toast.makeText(
                                 this@MainActivity,
@@ -1332,7 +1421,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         is EditTransactionResult.RevisionConflict -> {
                             if (refreshed != null && sheet.isShowing) {
-                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeCandidate = refreshedCand)
+                                renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeAction = refreshedAction)
                             }
                             Toast.makeText(this@MainActivity, "该账单已在后台更新，已刷新最新内容", Toast.LENGTH_SHORT).show()
                         }
@@ -1415,17 +1504,10 @@ class MainActivity : AppCompatActivity() {
             val sources = app.engine.store.listSourcesForTransaction(latestTx.id)
             val latestChange = app.engine.store.listChanges(30)
                 .firstOrNull { latestTx.id in it.affectedTxIds && it.opType.name != "UNDO" }
-            val mergeCand = if (latestTx.status == TxStatus.NEEDS_REVIEW &&
-                latestTx.aiModeUsed == OfficialBillImporter.SOURCE_TYPE_OFFICIAL_BILL &&
-                !latestTx.relatedTxId.isNullOrBlank()
-            ) {
-                app.engine.store.getTransaction(latestTx.relatedTxId)
-            } else {
-                null
-            }
+            val mergeAction = app.engine.findDetailMergeAction(latestTx.id)
             withContext(Dispatchers.Main) {
                 if (!isDestroyed && !isFinishing && sheet.isShowing) {
-                    renderSheetState(latestTx, sources, latestChange, syncInputs = false, mergeCandidate = mergeCand)
+                    renderSheetState(latestTx, sources, latestChange, syncInputs = false, mergeAction = mergeAction)
                 }
             }
         }
@@ -1587,7 +1669,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleExternalIntakeIntent(incoming: Intent?) {
+        val rawAction = incoming?.action.orEmpty()
+        val rawMime = incoming?.type.orEmpty()
         val batch = ExternalIntentGuard.extractSafeBatch(incoming, packageName) ?: return
+        app.diagnosticLogs.record(
+            category = "INTENT",
+            action = "EXTERNAL_INTAKE",
+            fields = mapOf(
+                "intentAction" to rawAction,
+                "mime" to rawMime,
+                "sniffKind" to batch.kind.name,
+                "uriCount" to batch.uris.size,
+                "truncated" to batch.truncatedCount,
+                "rejected" to batch.rejectedCount
+            )
+        )
         // Consume intent immediately so screen rotation / activity recreation never replays it
         incoming?.action = Intent.ACTION_MAIN
         incoming?.data = null
@@ -2007,10 +2103,36 @@ class MainActivity : AppCompatActivity() {
                     mergeTargetTxId = mergeTarget?.txId,
                     expectedMergeTargetRevision = mergeTarget?.revision
                 )
+                app.diagnosticLogs.record(
+                    category = "OCR",
+                    action = "COMMIT",
+                    fields = mapOf(
+                        "opType" to mode.name,
+                        "direction" to selectedDirection.name,
+                        "elapsedMs" to candidate.elapsedMs,
+                        "outcome" to res.javaClass.simpleName
+                    )
+                )
                 withContext(Dispatchers.Main) {
                     if (isDestroyed || isFinishing) return@withContext
+                    if (res is LedgerEngine.OcrCommitResult.StrongIdIgnoredConflict) {
+                        val ignoredId = conflict.strongIdIgnoredTxId
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle("该单号此前已被忽略")
+                            .setMessage("账本「内部/忽略」中已存在同强单号记录，已阻止重复入账。你可以直接前往查看并一键恢复。")
+                            .setPositiveButton("去查看/恢复") { _, _ ->
+                                openIgnoredTransactionById(ignoredId)
+                                onDone()
+                            }
+                            .setNegativeButton("暂不处理") { _, _ ->
+                                onDone()
+                            }
+                            .setOnCancelListener { onDone() }
+                            .show()
+                        return@withContext
+                    }
                     val msg = when (res) {
-                        is LedgerEngine.OcrCommitResult.CommittedNew -> "已离线确认入账"
+                        is LedgerEngine.OcrCommitResult.CommittedNew -> "已离线确认入账（点该条记录可一键撤回）"
                         is LedgerEngine.OcrCommitResult.MergedExisting -> "已合并至选中账单"
                         is LedgerEngine.OcrCommitResult.AlreadyExists -> "同单号记录已存在，未重复入账"
                         is LedgerEngine.OcrCommitResult.StrongIdConflict -> "强单号金额/方向冲突，已阻止覆盖"
@@ -2032,7 +2154,13 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("跳过/取消") { _, _ ->
                 onDone()
             }
-        if (conflict.weakCandidates.isNotEmpty()) {
+        val ignoredTxId = conflict.strongIdIgnoredTxId
+        if (ignoredTxId != null) {
+            builder.setNeutralButton("去查看/恢复") { _, _ ->
+                openIgnoredTransactionById(ignoredTxId)
+                onDone()
+            }
+        } else if (conflict.weakCandidates.isNotEmpty()) {
             builder.setNeutralButton("合并至选中账单", null)
         }
         val dialog = builder.setCancelable(false).create()
@@ -2040,11 +2168,26 @@ class MainActivity : AppCompatActivity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
                 commitWith(LedgerEngine.OcrCommitMode.CREATE_NEW, null, dialog)
             }
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
-                commitWith(LedgerEngine.OcrCommitMode.MERGE_INTO_EXISTING, selectedMergeTarget, dialog)
+            if (ignoredTxId == null && conflict.weakCandidates.isNotEmpty()) {
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+                    commitWith(LedgerEngine.OcrCommitMode.MERGE_INTO_EXISTING, selectedMergeTarget, dialog)
+                }
             }
         }
         dialog.show()
+    }
+
+    private fun openIgnoredTransactionById(txId: String?) {
+        switchTab(Tab.IGNORED)
+        if (txId.isNullOrBlank()) return
+        screenScope.launch {
+            val tx = app.engine.store.getTransaction(txId)
+            withContext(Dispatchers.Main) {
+                if (!isDestroyed && !isFinishing && tx != null) {
+                    showTransactionDetailSheet(tx)
+                }
+            }
+        }
     }
 
     private fun showBillImportReportDialog(report: BillImportReport) {

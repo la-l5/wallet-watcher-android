@@ -266,9 +266,9 @@ class LedgerEngineCoreTest {
         val store = InMemoryLedgerStore()
         val engine = LedgerEngine(store)
         val t0 = System.currentTimeMillis()
-        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "微信支付", "向蜜雪冰城付款12.00元，商品：柠檬水", t0))
-        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "尾号6288储蓄卡消费12.00元，财付通-蜜雪冰城", t0 + 800L))
-        engine.ingestNotification(RawNotification("com.unionpay", "云闪付", "交易通知", "卡号6225880112346288消费12.00元", t0 + 1500L))
+        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "微信支付", "向蜜雪冰城付款12.00元，商品：柠檬水", t0, externalId = "ord-triple-1"))
+        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "尾号6288储蓄卡消费12.00元，财付通-蜜雪冰城", t0 + 800L, externalId = "ord-triple-1"))
+        engine.ingestNotification(RawNotification("com.unionpay", "云闪付", "交易通知", "卡号6225880112346288消费12.00元", t0 + 1500L, externalId = "ord-triple-1"))
         engine.flushExpired(forceAll = true)
 
         val summary = engine.getSummary()
@@ -482,14 +482,14 @@ class LedgerEngineCoreTest {
     fun refundToBankCardMergesIntoSingleRefundAndDoesNotInflateIncome() {
         val engine = LedgerEngine(InMemoryLedgerStore())
         val t0 = 1_700_000_000_000L
-        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "微信支付", "向美团外卖付款38.00元", t0))
-        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "尾号6288消费38.00元，商户：财付通-美团", t0 + 500L))
+        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "微信支付", "向美团外卖付款38.00元", t0, externalId = "ord-meituan-pay-1"))
+        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "尾号6288消费38.00元，商户：财付通-美团", t0 + 500L, externalId = "ord-meituan-pay-1"))
         engine.flushExpired(forceAll = true)
         assertEquals(1, engine.getSummary(t0).recordedCount)
         assertEquals(3800L, engine.getSummary(t0).byCurrency["CNY"]!!.netPersonalExpenseMinor)
 
-        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "退款通知", "美团外卖退款38.00元已退回招商银行尾号6288", t0 + 30_000L))
-        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "您尾号6288储蓄卡入账人民币38.00元，对方：财付通-美团", t0 + 31_000L))
+        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "退款通知", "美团外卖退款38.00元已退回招商银行尾号6288", t0 + 30_000L, externalId = "ord-meituan-ref-1"))
+        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "您尾号6288储蓄卡入账人民币38.00元，对方：财付通-美团", t0 + 31_000L, externalId = "ord-meituan-ref-1"))
         engine.flushExpired(forceAll = true)
 
         val summary = engine.getSummary(t0)
@@ -742,15 +742,15 @@ class LedgerEngineCoreTest {
 
         // Flush composite WeChat payment first (25.00 = 10.00 WeChat Balance + 15.00 Bank Card)
         engine.ingestNotification(
-            RawNotification("com.tencent.mm", "微信", "微信支付", "向盒马鲜生付款，微信余额 10 元＋银行卡 15 元，订单实付 25 元", t0)
+            RawNotification("com.tencent.mm", "微信", "微信支付", "向盒马鲜生付款，微信余额 10 元＋银行卡 15 元，订单实付 25 元", t0, externalId = "ord-split-hema-1")
         )
         engine.flushExpired(true)
         assertEquals(1, store.listTransactions().size)
         assertEquals(2500L, engine.getSummary(t0).byCurrency["CNY"]!!.netPersonalExpenseMinor)
 
-        // Later bank card debit of 15.00 arrives -> must link as SPLIT_FUNDING rather than double-counting +15.00!
+        // Later bank card debit of 15.00 arrives with shared strong orderId -> must link as SPLIT_FUNDING rather than double-counting +15.00!
         engine.ingestNotification(
-            RawNotification("cmb.pb", "招商银行", "动账提醒", "您尾号6288储蓄卡消费人民币15.00元，商户：财付通-盒马鲜生", t0 + 15_000L)
+            RawNotification("cmb.pb", "招商银行", "动账提醒", "您尾号6288储蓄卡消费人民币15.00元，商户：财付通-盒马鲜生", t0 + 15_000L, externalId = "ord-split-hema-1")
         )
         engine.flushExpired(true)
 
@@ -877,8 +877,8 @@ class LedgerEngineCoreTest {
         val engine = LedgerEngine(store)
         val t0 = 1_700_000_000_000L
 
-        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "微信支付", "向蜜雪冰城付款12.00元", t0))
-        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "尾号6288消费12.00元，商户：财付通-蜜雪冰城", t0 + 500L))
+        engine.ingestNotification(RawNotification("com.tencent.mm", "微信", "微信支付", "向蜜雪冰城付款12.00元", t0, externalId = "ord-split-1"))
+        engine.ingestNotification(RawNotification("cmb.pb", "招商银行", "动账提醒", "尾号6288消费12.00元，商户：财付通-蜜雪冰城", t0 + 500L, externalId = "ord-split-1"))
         engine.flushExpired(true)
 
         val merged = store.listTransactions().single()
