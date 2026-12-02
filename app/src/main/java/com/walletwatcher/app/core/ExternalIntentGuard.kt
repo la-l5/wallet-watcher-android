@@ -71,7 +71,9 @@ object ExternalIntentGuard {
 
         val rawUris = LinkedHashSet<Uri>()
         intent.data?.let { rawUris.add(it) }
-        if (action == Intent.ACTION_SEND) {
+        // ACTION_SEND carries EXTRA_STREAM; ACTION_VIEW additionally checks EXTRA_STREAM as a fallback
+        // for targeted deliveries where callers attach the URI in EXTRA_STREAM alongside/instead of data.
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_VIEW) {
             getParcelableExtraCompat(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let { rawUris.add(it) }
         } else if (action == Intent.ACTION_SEND_MULTIPLE) {
             getParcelableArrayListExtraCompat(intent, Intent.EXTRA_STREAM, Uri::class.java)?.forEach {
@@ -124,10 +126,39 @@ object ExternalIntentGuard {
     }
 
     fun isSafeExternalContentUri(uri: Uri, ownFileProviderAuthority: String): Boolean {
-        if (!"content".equals(uri.scheme, ignoreCase = true)) return false
-        val authority = uri.authority.orEmpty()
-        if (authority.isBlank()) return false
-        if (authority.equals(ownFileProviderAuthority, ignoreCase = true)) return false
+        return isSafeExternalContentAuthority(
+            scheme = uri.scheme,
+            authority = uri.authority,
+            host = uri.host,
+            ownFileProviderAuthority = ownFileProviderAuthority
+        )
+    }
+
+    /**
+     * Pure-JVM verifiable authority guard for external `content://` URIs:
+     * - Strictly requires `content` scheme and non-blank authority/host.
+     * - Explicitly rejects any authority carrying user-info (`userId@authority`, Android multi-user syntax)
+     *   so `content://0@own.fileprovider/...` can never bypass own-provider blocking.
+     * - Normalizes and compares both authority and host case-insensitively against ownFileProviderAuthority.
+     */
+    internal fun isSafeExternalContentAuthority(
+        scheme: String?,
+        authority: String?,
+        host: String?,
+        ownFileProviderAuthority: String
+    ): Boolean {
+        if (!"content".equals(scheme?.trim(), ignoreCase = true)) return false
+        val rawAuthority = authority?.trim().orEmpty()
+        if (rawAuthority.isBlank()) return false
+        if (rawAuthority.contains('@')) return false
+        val normalizedOwn = ownFileProviderAuthority.trim()
+        if (normalizedOwn.isNotBlank() && rawAuthority.equals(normalizedOwn, ignoreCase = true)) return false
+        val normalizedHost = host?.trim()?.substringAfterLast('@').orEmpty()
+        if (normalizedHost.isNotBlank() && normalizedOwn.isNotBlank() &&
+            normalizedHost.equals(normalizedOwn, ignoreCase = true)
+        ) {
+            return false
+        }
         return true
     }
 

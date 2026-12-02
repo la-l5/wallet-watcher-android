@@ -189,9 +189,11 @@ class DiagnosticLogBuffer(
             return "$dir $status $cur 合并通知=$boundedCount"
         }
 
-        private val ALLOWED_CATEGORIES = setOf("INTENT", "OCR", "USER_OP", "LEDGER", "SYSTEM")
+        private val ALLOWED_CATEGORIES = setOf("INTENT", "OCR", "USER_OP", "LEDGER", "SYSTEM", "A11Y", "NOTIFY", "PERM")
         private val ALLOWED_ACTIONS = setOf(
-            "EXTERNAL_INTAKE", "COMMIT", "UNDO", "EDIT", "IGNORE", "RESCUE", "MERGE", "SPLIT", "EXPORT"
+            "EXTERNAL_INTAKE", "EXTERNAL_INTAKE_IGNORED",
+            "COMMIT", "UNDO", "EDIT", "IGNORE", "RESCUE", "MERGE", "SPLIT", "EXPORT",
+            "SCAN", "INGEST", "SKIP", "REJECT", "OPEN_SETTINGS"
         )
 
         private val ALLOWED_SNIFF_KINDS = setOf("IMAGE", "BILL_ARCHIVE_OR_TABLE", "UNSUPPORTED")
@@ -207,29 +209,62 @@ class DiagnosticLogBuffer(
         private val ALLOWED_ERROR_CODES = setOf(
             "NONE", "TIMEOUT", "SECURITY", "OOM", "UNSUPPORTED", "CANCELLED", "IO_ERROR"
         )
+        private val ALLOWED_WINDOW_BUCKETS = setOf(
+            "None", "BlockedUI", "WalletOrderUI", "RemittanceUI", "LuckyMoneyUI",
+            "BillDetailUI", "WalletPayUI", "WebViewUI", "MiniProgramUI", "DialogUI", "OtherUI"
+        )
+        private val ALLOWED_SCAN_STAGES = setOf(
+            "accepted", "no_anchor", "deduped", "stale_session", "empty_texts",
+            "unsafe_snapshot", "disallowed_event_package", "null_root",
+            "root_package_mismatch", "window_id_mismatch", "blocked_window_class",
+            "budget_truncated", "truncated", "password_field", "child_read_error",
+            "no_uri", "unsupported_uri", "other"
+        )
+        private val ALLOWED_SCHEMES = setOf("CONTENT", "FILE", "HTTP", "EMPTY", "OTHER")
+        private val ALLOWED_PKG_BUCKETS = setOf("WECHAT", "ALIPAY", "BANK", "SMS", "CONSUMER", "OTHER")
 
         private val BOUNDED_INT_KEYS = setOf(
-            "uriCount", "truncated", "rejected", "mergedCount", "elapsedMs", "candidateCount", "revision", "sourceCount"
+            "uriCount", "truncated", "rejected", "mergedCount", "elapsedMs",
+            "candidateCount", "revision", "sourceCount", "visitedNodes", "textCount"
         )
 
         private val AUDIT_STAGE_TEMPLATES: Map<String, String> = mapOf(
             "INGEST" to "notification_ingested",
+            "CAPTURE" to "notification_captured",
+            "UNPACK" to "grouped_notification_unpacked",
             "DEDUP" to "buffer_dedup_matched",
+            "DEDUP_MERGE" to "buffer_dedup_merged",
+            "AI_DECISION" to "ledger_decision_computed",
             "SANITIZE" to "privacy_redaction_applied",
             "OFFLINE_QUEUE" to "queued_offline",
+            "OFFLINE_REPLAY" to "offline_queue_replayed",
             "SPLIT_LINK" to "split_funding_linked",
             "CROSS_CHANNEL_REVIEW" to "cross_channel_review_flagged",
             "MIRROR" to "mirror_transfer_netted",
+            "MIRROR_NETTING" to "mirror_transfer_netted",
             "RECORD" to "transaction_recorded",
             "USER_EDIT" to "user_edited_tx",
             "USER_IGNORE" to "user_ignored_tx",
             "USER_RESCUE" to "user_rescued_tx",
             "USER_UNDO" to "user_undid_change",
             "USER_SPLIT" to "user_split_merged_tx",
+            "USER_MERGE" to "user_merged_tx",
+            "USER_RULE" to "user_merchant_rule_updated",
             "SCREEN_INGEST" to "screen_capture_ingested",
+            "SCREEN_BACKFILL" to "screen_capture_backfilled",
+            "SCREEN_DIAG" to "screen_scan_diagnostic",
+            "SCREEN_SKIP" to "screen_capture_skipped",
+            "ACCESSIBILITY" to "accessibility_service_state",
+            "SERVICE" to "notification_service_state",
             "OFFICIAL_IMPORT" to "official_bill_imported",
+            "BILL_IMPORT" to "official_bill_imported",
+            "BILL_MERGE" to "official_bill_merged",
             "OCR_COMMIT" to "ocr_candidate_committed",
+            "OCR_MERGE" to "ocr_candidate_merged",
+            "OCR_DIAG" to "ocr_pipeline_diagnostic",
+            "CONFIG" to "local_config_updated",
             "BACKUP" to "backup_or_restore_op",
+            "RESTORE_REPLAY_ERR" to "restore_replay_error",
             "CLEAR" to "local_data_cleared"
         )
 
@@ -247,8 +282,11 @@ class DiagnosticLogBuffer(
             return when {
                 base.startsWith("image/") -> "IMAGE"
                 base == "application/zip" || base == "application/x-zip-compressed" -> "ZIP"
-                base == "text/csv" || base == "text/comma-separated-values" || base == "text/tab-separated-values" -> "CSV"
-                base == "application/vnd.ms-excel" ||
+                base == "text/csv" || base == "application/csv" ||
+                    base == "text/comma-separated-values" || base == "text/x-comma-separated-values" ||
+                    base == "text/tab-separated-values" -> "CSV"
+                base == "application/vnd.ms-excel" || base == "application/x-excel" ||
+                    base == "application/msexcel" ||
                     base == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> "EXCEL"
                 base == "text/plain" -> "PLAIN_TEXT"
                 base == "application/octet-stream" -> "OCTET_STREAM"
@@ -331,7 +369,22 @@ class DiagnosticLogBuffer(
                 "opType" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_OP_TYPES } ?: "OTHER_OP"
                 "outcome" -> projectOutcome(raw)
                 "errorCode" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_ERROR_CODES } ?: "OTHER_ERR"
+                "windowBucket" -> raw.takeIf { it in ALLOWED_WINDOW_BUCKETS } ?: "OtherUI"
+                "stage" -> raw.lowercase(Locale.US).takeIf { it in ALLOWED_SCAN_STAGES } ?: "other"
+                "scheme" -> projectScheme(raw)
+                "pkgBucket" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_PKG_BUCKETS } ?: "OTHER"
                 else -> null
+            }
+        }
+
+        private fun projectScheme(raw: String): String {
+            val lower = raw.trim().lowercase(Locale.US)
+            return when {
+                lower.isEmpty() -> "EMPTY"
+                lower == "content" -> "CONTENT"
+                lower == "file" -> "FILE"
+                lower == "http" || lower == "https" -> "HTTP"
+                else -> "OTHER"
             }
         }
     }

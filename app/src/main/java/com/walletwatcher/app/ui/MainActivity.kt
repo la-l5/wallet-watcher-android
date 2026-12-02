@@ -695,26 +695,44 @@ class MainActivity : AppCompatActivity() {
     private fun showPermissionPipelineDialog() {
         val view = LayoutInflater.from(this).inflate(R.layout.dialog_permission_pipeline, null)
         val btnNextPendingStep = view.findViewById<Button>(R.id.btnNextPendingStep)
+        val cardCompletedSummary = view.findViewById<LinearLayout>(R.id.cardCompletedSummary)
+        val tvCompletedSummary = view.findViewById<TextView>(R.id.tvCompletedSummary)
+        val btnToggleCompletedSteps = view.findViewById<Button>(R.id.btnToggleCompletedSteps)
+
+        val cardStepNotify = view.findViewById<LinearLayout>(R.id.cardStepNotify)
         val tvStepNotifyStatus = view.findViewById<TextView>(R.id.tvStepNotifyStatus)
         val tvStepNotifyDesc = view.findViewById<TextView>(R.id.tvStepNotifyDesc)
         val btnStepNotify = view.findViewById<Button>(R.id.btnStepNotify)
 
+        val cardStepBattery = view.findViewById<LinearLayout>(R.id.cardStepBattery)
         val tvStepBatteryStatus = view.findViewById<TextView>(R.id.tvStepBatteryStatus)
         val btnStepBattery = view.findViewById<Button>(R.id.btnStepBattery)
 
+        val cardStepOem = view.findViewById<LinearLayout>(R.id.cardStepOem)
         val tvStepOemTitle = view.findViewById<TextView>(R.id.tvStepOemTitle)
         val tvStepOemStatus = view.findViewById<TextView>(R.id.tvStepOemStatus)
         val tvStepOemDesc = view.findViewById<TextView>(R.id.tvStepOemDesc)
         val btnStepOem = view.findViewById<Button>(R.id.btnStepOem)
         val btnStepOemSkip = view.findViewById<Button>(R.id.btnStepOemSkip)
 
+        val cardStepScreen = view.findViewById<LinearLayout>(R.id.cardStepScreen)
         val tvStepScreenStatus = view.findViewById<TextView>(R.id.tvStepScreenStatus)
         val btnStepScreen = view.findViewById<Button>(R.id.btnStepScreen)
         val btnScreenRestrictedHelp = view.findViewById<Button>(R.id.btnScreenRestrictedHelp)
 
+        val cardStepPayAppNotify = view.findViewById<LinearLayout>(R.id.cardStepPayAppNotify)
+        val tvStepPayAppNotifyStatus = view.findViewById<TextView>(R.id.tvStepPayAppNotifyStatus)
+        val tvStepPayAppNotifyDesc = view.findViewById<TextView>(R.id.tvStepPayAppNotifyDesc)
+        val btnOpenAlipayNotify = view.findViewById<Button>(R.id.btnOpenAlipayNotify)
+        val btnOpenWeChatNotify = view.findViewById<Button>(R.id.btnOpenWeChatNotify)
+        val btnOpenOwnPostNotify = view.findViewById<Button>(R.id.btnOpenOwnPostNotify)
+        val btnOpenInstallUnknownApps = view.findViewById<Button>(R.id.btnOpenInstallUnknownApps)
+
         val cardRestrictedHint = view.findViewById<LinearLayout>(R.id.cardRestrictedHint)
         val btnOpenAppDetails = view.findViewById<Button>(R.id.btnOpenAppDetails)
         val tvPipelineDiagnostics = view.findViewById<TextView>(R.id.tvPipelineDiagnostics)
+
+        var showCompletedCards = false
 
         fun styleBadge(tv: TextView, text: String, bgColorRes: Int, textColorRes: Int) {
             tv.text = text
@@ -726,10 +744,16 @@ class MainActivity : AppCompatActivity() {
             val notifGranted = PermissionRouter.isNotificationListenerGranted(this)
             val batteryExempt = PermissionRouter.isIgnoringBatteryOptimizations(this)
             val screenEnabled = PermissionRouter.isAccessibilityServiceEnabled(this)
+            val ownPostNotifGranted = PermissionRouter.isPostNotificationsGranted(this)
+            val installUnknownGranted = PermissionRouter.isInstallUnknownAppsGranted(this)
             val oemGuide = PermissionRouter.detectOemGuide()
             val hasOemCandidates = oemGuide.candidates.isNotEmpty()
             val oemVisited = PermissionRouter.isOemAutoStartVisited(this)
             val oemAcknowledged = PermissionRouter.isOemStepAcknowledged(this)
+
+            // Use strictly real NotificationListener observations (never Accessibility/OCR/bill import)
+            val hasAlipayNotif = PermissionRouter.hasObservedRealNotification(this, com.walletwatcher.app.core.ScreenBillParser.PKG_ALIPAY)
+            val hasWeChatNotif = PermissionRouter.hasObservedRealNotification(this, com.walletwatcher.app.core.ScreenBillParser.PKG_WECHAT)
 
             // Top one-tap relay button pointing directly to the next incomplete step
             val totalRelaySteps = if (hasOemCandidates) 3 else 2
@@ -758,13 +782,22 @@ class MainActivity : AppCompatActivity() {
                     btnNextPendingStep.setOnClickListener { btnStepOem.performClick() }
                 }
                 NextPermissionStep.ALL_READY -> {
-                    btnNextPendingStep.visibility = View.GONE
+                    if (!ownPostNotifGranted) {
+                        btnNextPendingStep.visibility = View.VISIBLE
+                        btnNextPendingStep.text = "补充一步：开启本应用守护通知 →"
+                        btnNextPendingStep.setOnClickListener {
+                            PermissionRouter.openAppNotificationSettings(this, packageName)
+                        }
+                    } else {
+                        btnNextPendingStep.visibility = View.GONE
+                    }
                 }
             }
 
             // Step 1: Notification Listener
+            val notifyDone = notifGranted && app.isListenerConnected
             when {
-                notifGranted && app.isListenerConnected -> {
+                notifyDone -> {
                     styleBadge(tvStepNotifyStatus, "✓ 守护中", R.color.status_ok_bg, R.color.status_ok_text)
                     tvStepNotifyDesc.text = "通知监听已绑定在线，正在自动识别支付与动账通知。"
                     btnStepNotify.text = "已开启（点此可复查）"
@@ -793,6 +826,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             // Step 3: OEM Auto-Start (distinguishes generic device, direct OEM opened, and manual skip/done)
+            val oemDone = !hasOemCandidates || oemVisited || oemAcknowledged
             tvStepOemTitle.text = "3. ${oemGuide.displayName}保活（防杀后台）"
             tvStepOemDesc.text = oemGuide.stepTip
             when {
@@ -819,8 +853,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             // Step 4: Optional Read-Only Accessibility
+            val screenDone = screenEnabled && app.isAccessibilityConnected
             when {
-                screenEnabled && app.isAccessibilityConnected -> {
+                screenDone -> {
                     styleBadge(tvStepScreenStatus, "✓ 只读运行中", R.color.status_ok_bg, R.color.status_ok_text)
                     btnStepScreen.text = "已开启（点此可随时关闭）"
                 }
@@ -833,6 +868,45 @@ class MainActivity : AppCompatActivity() {
                     btnStepScreen.text = "自愿开启只读屏幕增强"
                 }
             }
+
+            // Step 5: Pay-App notification settings one-tap router & app self-permissions.
+            // Never claim third-party system switch state from history; keep pay-app shortcuts reachable.
+            val payAppObservedBoth = hasAlipayNotif && hasWeChatNotif
+            if (payAppObservedBoth && ownPostNotifGranted && installUnknownGranted) {
+                styleBadge(tvStepPayAppNotifyStatus, "曾收到通知", R.color.status_ok_bg, R.color.status_ok_text)
+                tvStepPayAppNotifyDesc.text = "本机通知监听曾收到过微信与支付宝推送；系统不允许读取对方开关，若花呗/免密漏记可随时直达复查。"
+            } else {
+                styleBadge(tvStepPayAppNotifyStatus, "一键直达", R.color.status_opt_bg, R.color.status_opt_text)
+                tvStepPayAppNotifyDesc.text = "系统禁止读取其他 App 通知开关，花呗/免密漏记或未收到推送时，可一键直达其系统通知设置页开启。"
+            }
+            btnOpenAlipayNotify.text = if (hasAlipayNotif) "支付宝通知（曾收到）" else "直达支付宝通知 →"
+            btnOpenWeChatNotify.text = if (hasWeChatNotif) "微信通知（曾收到）" else "直达微信通知 →"
+            btnOpenOwnPostNotify.visibility = if (!ownPostNotifGranted) View.VISIBLE else View.GONE
+            btnOpenInstallUnknownApps.visibility = if (!installUnknownGranted) View.VISIBLE else View.GONE
+
+            // Auto-skip already-completed own-app permission cards by default so only pending items stand out
+            val completedLabels = buildList {
+                if (notifyDone) add("通知监听")
+                if (batteryExempt) add("电池优化")
+                if (oemDone && hasOemCandidates) add("厂商保活")
+                if (screenDone) add("屏幕增强")
+                if (ownPostNotifGranted) add("本应用通知")
+                if (installUnknownGranted) add("应用内更新安装")
+            }
+            if (completedLabels.isNotEmpty()) {
+                cardCompletedSummary.visibility = View.VISIBLE
+                tvCompletedSummary.text = "已自动跳过 ${completedLabels.size} 项已开启权限：${completedLabels.joinToString(" / ")}"
+                btnToggleCompletedSteps.text = if (showCompletedCards) "收起已开项" else "展开复查"
+            } else {
+                cardCompletedSummary.visibility = View.GONE
+            }
+            cardStepNotify.visibility = if (notifyDone && !showCompletedCards) View.GONE else View.VISIBLE
+            cardStepBattery.visibility = if (batteryExempt && !showCompletedCards) View.GONE else View.VISIBLE
+            cardStepOem.visibility = if (oemDone && !showCompletedCards) View.GONE else View.VISIBLE
+            cardStepScreen.visibility = if (screenDone && !showCompletedCards) View.GONE else View.VISIBLE
+            // Pay-app system switches cannot be read by third-party apps; keep this card accessible
+            // while hiding already-granted own-app sub-buttons (btnOpenOwnPostNotify / btnOpenInstallUnknownApps).
+            cardStepPayAppNotify.visibility = View.VISIBLE
 
             // Show on-demand Restricted Settings helper under Step 4 on Android 13+ when Step 4 is off
             btnScreenRestrictedHelp.visibility = if (
@@ -854,6 +928,10 @@ class MainActivity : AppCompatActivity() {
                 "$powerSaveText · 上次退出：${app.getLastReadableExitReason()}"
         }
 
+        btnToggleCompletedSteps.setOnClickListener {
+            showCompletedCards = !showCompletedCards
+            refreshCards()
+        }
         btnStepNotify.setOnClickListener {
             PermissionRouter.openNotificationListenerSettings(this)
         }
@@ -879,6 +957,24 @@ class MainActivity : AppCompatActivity() {
         }
         btnStepScreen.setOnClickListener {
             PermissionRouter.openAccessibilitySettings(this)
+        }
+        btnOpenAlipayNotify.setOnClickListener {
+            app.diagnosticLogs.record("PERM", "OPEN_SETTINGS", mapOf("pkgBucket" to "ALIPAY"))
+            if (!PermissionRouter.openAppNotificationSettings(this, com.walletwatcher.app.core.ScreenBillParser.PKG_ALIPAY)) {
+                Toast.makeText(this, "未找到支付宝，请确认已安装", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnOpenWeChatNotify.setOnClickListener {
+            app.diagnosticLogs.record("PERM", "OPEN_SETTINGS", mapOf("pkgBucket" to "WECHAT"))
+            if (!PermissionRouter.openAppNotificationSettings(this, com.walletwatcher.app.core.ScreenBillParser.PKG_WECHAT)) {
+                Toast.makeText(this, "未找到微信，请确认已安装", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnOpenOwnPostNotify.setOnClickListener {
+            PermissionRouter.openAppNotificationSettings(this, packageName)
+        }
+        btnOpenInstallUnknownApps.setOnClickListener {
+            PermissionRouter.openInstallUnknownAppsSettings(this)
         }
         btnScreenRestrictedHelp.setOnClickListener {
             PermissionRouter.openAppDetails(this)
@@ -1672,14 +1768,41 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleExternalIntakeIntent(incoming: Intent?) {
         val rawAction = incoming?.action.orEmpty()
+        val isExternalAction = rawAction == Intent.ACTION_VIEW ||
+            rawAction == Intent.ACTION_SEND ||
+            rawAction == Intent.ACTION_SEND_MULTIPLE
+        if (!isExternalAction) return
         val rawMime = incoming?.type.orEmpty()
-        val batch = ExternalIntentGuard.extractSafeBatch(incoming, packageName) ?: return
+        val rawScheme = incoming?.data?.scheme
+            ?: incoming?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri?.scheme
+            ?: ""
+        val batch = ExternalIntentGuard.extractSafeBatch(incoming, packageName)
+        if (batch == null) {
+            app.diagnosticLogs.record(
+                category = "INTENT",
+                action = "EXTERNAL_INTAKE_IGNORED",
+                fields = mapOf(
+                    "intentAction" to rawAction,
+                    "mime" to rawMime,
+                    "scheme" to rawScheme,
+                    "stage" to "no_uri"
+                )
+            )
+            incoming?.action = Intent.ACTION_MAIN
+            Toast.makeText(
+                this,
+                "未收到可读取的外部文件，请在微信内先下载原文件后重试，或在主界面点「导入账单」",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         app.diagnosticLogs.record(
             category = "INTENT",
             action = "EXTERNAL_INTAKE",
             fields = mapOf(
                 "intentAction" to rawAction,
                 "mime" to rawMime,
+                "scheme" to rawScheme,
                 "sniffKind" to batch.kind.name,
                 "uriCount" to batch.uris.size,
                 "truncated" to batch.truncatedCount,

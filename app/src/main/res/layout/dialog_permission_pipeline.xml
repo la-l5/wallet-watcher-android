@@ -20,6 +20,40 @@
             android:textSize="13sp"
             android:textStyle="bold" />
 
+        <!-- 已开启权限自动折叠摘要栏：已开的默认跳过不打扰，需要复查时再展开 -->
+        <LinearLayout
+            android:id="@+id/cardCompletedSummary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="@color/status_ok_bg"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="8dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/tvCompletedSummary"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="已自动跳过已开启的权限"
+                android:textColor="@color/status_ok_text"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnToggleCompletedSteps"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="6dp"
+                android:text="展开查看"
+                android:textSize="11sp" />
+        </LinearLayout>
+
         <!-- 前置第 0 步：Android 13–15 侧载受限设置提示卡（置顶，避免撞灰开关再绕回来） -->
         <LinearLayout
             android:id="@+id/cardRestrictedHint"
@@ -298,6 +332,99 @@
                 android:layout_height="32dp"
                 android:layout_gravity="end"
                 android:text="Android 13+ 开关灰掉？直达应用详情 →"
+                android:textSize="11sp"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <!-- 卡片 5：支付软件动账通知一键直达（支付宝/微信免密或漏通知时快速开启） -->
+        <LinearLayout
+            android:id="@+id/cardStepPayAppNotify"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:background="@color/surface"
+            android:elevation="1dp"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="5. 支付宝 / 微信动账通知直达"
+                    android:textColor="@color/text_main"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvStepPayAppNotifyStatus"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:paddingHorizontal="8dp"
+                    android:paddingVertical="2dp"
+                    android:text="一键直达"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvStepPayAppNotifyDesc"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="花呗/免密支付漏记时，一键直达系统通知管理确认允许通知。已收到过通知的渠道会自动标记畅通。"
+                android:textColor="@color/text_muted"
+                android:textSize="12sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnOpenAlipayNotify"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:text="直达支付宝通知"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/btnOpenWeChatNotify"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:text="直达微信通知"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btnOpenOwnPostNotify"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_gravity="end"
+                android:text="本应用通知未开启？一键直达 →"
+                android:textSize="11sp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btnOpenInstallUnknownApps"
+                style="@style/Widget.MaterialComponents.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:layout_gravity="end"
+                android:text="应用内更新安装权限未开？一键直达 →"
                 android:textSize="11sp"
                 android:visibility="gone" />
         </LinearLayout>

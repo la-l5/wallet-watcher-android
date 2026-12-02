@@ -684,8 +684,8 @@ class LedgerEngine(
         // Consumer e-commerce / food-delivery / ride-hailing apps are NOT cash income accounts:
         // never let promo red packets or vague "到账" notices from these apps book as INCOME.
         if (notif.sourceType != ScreenBillParser.SOURCE_TYPE_ACCESSIBILITY &&
-            notif.appPackage in NON_FINANCIAL_CONSUMER_PACKAGES &&
-            clue.roughDirection == "IN"
+            clue.roughDirection == "IN" &&
+            (notif.appPackage in NON_FINANCIAL_CONSUMER_PACKAGES || isConsumerPlatformPromoRedPacketSms(notif, combined))
         ) {
             return
         }
@@ -3269,6 +3269,65 @@ class LedgerEngine(
             "余额不足", "交易关闭", "订单已取消", "支付已取消", "操作已撤销", "未扣款成功"
         )
 
+        internal fun isConsumerPlatformPromoRedPacketSms(notif: RawNotification, combined: String): Boolean {
+            if (notif.sourceType != "sms") return false
+            if (!combined.contains("红包")) return false
+            val nonPendingClauses = AmountCandidateExtractor.splitClauses(combined)
+                .filterNot { AmountCandidateExtractor.isPendingOrUpcomingClause(it) }
+            val headerWindow = "${notif.title} ${combined.take(28)}"
+            val senderIsConsumerBrand = SMS_CONSUMER_PROMO_BRANDS.any { brand ->
+                headerWindow.contains("【$brand") || headerWindow.contains("[$brand") || notif.title.contains(brand)
+            }
+
+            // Never intercept when a non-pending clause carries a genuine bank/salary credit voucher with an amount
+            // (not a promo red-packet itself claiming "红包已入账/已存入"):
+            // - Strong payroll/bank-transfer cues pass directly;
+            // - Generic credit verbs ("已入账"/"已存入") MUST be bound to bank/account context in the same clause
+            //   and must not have a promo red-packet as the credited subject or a consumer-brand SMS header.
+            val hasBankCreditVoucherClause = !senderIsConsumerBrand && nonPendingClauses.any { clause ->
+                if (!DIGIT_REGEX.containsMatchIn(clause)) return@any false
+                if (PROMO_RED_PACKET_CREDIT_SUBJECT_REGEX.containsMatchIn(clause)) return@any false
+                if (STRONG_BANK_CREDIT_SMS_CUES.any { clause.contains(it) }) return@any true
+                val hasGenericCreditVerb = GENERIC_CREDIT_SMS_VERBS.any { clause.contains(it) }
+                val hasBankAccountContext = CARD_TAIL_REGEX.containsMatchIn(clause) ||
+                    BANK_ACCOUNT_CONTEXT_CUES.any { clause.contains(it) }
+                hasGenericCreditVerb && hasBankAccountContext
+            }
+            if (hasBankCreditVoucherClause) return false
+
+            if (senderIsConsumerBrand) return true
+
+            val hasConsumerBrand = SMS_CONSUMER_PROMO_BRANDS.any { combined.contains(it) }
+            val hasPromoRedPacketCue = PROMO_RED_PACKET_CREDIT_SUBJECT_REGEX.containsMatchIn(combined) ||
+                listOf(
+                    "领红包", "领取红包", "红包已到账", "红包到账", "红包待领", "红包已发",
+                    "现金红包", "无门槛红包", "外卖红包", "立减红包", "专享红包", "购物红包",
+                    "快去下单", "今日有效"
+                ).any { combined.contains(it) }
+            return hasConsumerBrand && hasPromoRedPacketCue && !CARD_TAIL_REGEX.containsMatchIn(combined)
+        }
+
+        private val STRONG_BANK_CREDIT_SMS_CUES = listOf(
+            "代发工资", "工资入账", "实发工资", "代发薪资", "薪资入账", "发薪入账",
+            "转账入账", "汇款入账", "银证转账"
+        )
+
+        private val GENERIC_CREDIT_SMS_VERBS = listOf(
+            "已入账", "入账成功", "入账人民币", "存入人民币", "已存入", "入账", "存入"
+        )
+
+        private val BANK_ACCOUNT_CONTEXT_CUES = listOf(
+            "储蓄卡", "借记卡", "信用卡", "银行", "账户", "活期", "尾号", "网银"
+        )
+
+        private val PROMO_RED_PACKET_CREDIT_SUBJECT_REGEX = Regex(
+            """(?:专享|购物|现金|外卖|美团|淘宝|天猫|京东|拼多多|抖音|平台|无门槛|膨胀|通用|抵扣|消费|满减|立减|新人|超级)?红包\s*(?:已|成功)?(?:入账|存入|到账)"""
+        )
+
+        private val SMS_CONSUMER_PROMO_BRANDS = listOf(
+            "淘宝", "天猫", "美团", "拼多多", "京东", "抖音", "饿了么", "携程", "滴滴", "唯品会", "高德"
+        )
+
         // Unconditionally non-transactional domains (never appear in completed payment/salary vouchers)
         private val HARD_NOISE_KEYWORDS = listOf(
             "验证码", "动态密码", "校验码", "短信验证", "安全验证", "解压密码", "账单密码",
@@ -3286,12 +3345,13 @@ class LedgerEngine(
         // (overridable ONLY when an explicit completed transaction voucher exists in a non-pending clause)
         private val CONTEXTUAL_NOISE_KEYWORDS = listOf(
             "招聘", "求职", "面试", "简历", "投递", "招工", "兼职", "急招", "热招",
-            "薪资", "月薪", "日薪", "年薪", "底薪", "起薪",
+            "薪资", "月薪", "日薪", "年薪", "底薪", "起薪", "向您发来", "发来新消息",
             "已签收", "已发货", "派送中", "快递已",
             "优惠券", "代金券", "神券", "消费券", "立减券", "立减金", "满减", "领券",
             "现金券", "满减券", "折扣券", "抵用券", "外卖券", "团购券",
             "外卖红包", "美团红包", "平台红包", "无门槛红包", "膨胀红包", "通用红包", "购物红包",
             "抵扣红包", "消费红包", "满减红包", "团购红包", "打车红包", "店铺红包", "专属红包",
+            "专享红包", "现金红包", "立减红包", "红包待领", "红包已发", "淘礼金", "膨胀金",
             "新人红包", "翻倍红包", "天天领红包", "叠加红包", "红包已到账", "红包到账",
             "津贴", "补贴金", "体验金", "福利金", "淘金币", "美团币",
             "快去下单", "立即下单", "点外卖", "即将过期", "今日到期", "限时有效", "已发放至", "已放入",

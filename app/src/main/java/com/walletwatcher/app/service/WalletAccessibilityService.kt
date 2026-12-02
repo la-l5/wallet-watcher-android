@@ -648,7 +648,26 @@ class WalletAccessibilityService : AccessibilityService() {
 
     private fun recordLiveDiagnostics(pkg: String, outcome: ScreenProcessOutcome, nowMonoMs: Long) {
         val liveApp = appOrNull ?: return
-        recordDiagnosticsToTargets(
+        val pkgBucket = when (pkg) {
+            ScreenBillParser.PKG_WECHAT -> "WECHAT"
+            ScreenBillParser.PKG_ALIPAY -> "ALIPAY"
+            else -> "OTHER"
+        }
+        if (outcome.accepted) {
+            liveApp.diagnosticLogs.record(
+                category = "A11Y",
+                action = "INGEST",
+                fields = mapOf(
+                    "pkgBucket" to pkgBucket,
+                    "stage" to outcome.stage,
+                    "windowBucket" to outcome.windowClassBucket,
+                    "visitedNodes" to outcome.visitedNodes,
+                    "textCount" to outcome.textCount,
+                    "elapsedMs" to outcome.elapsedMs
+                )
+            )
+        }
+        val wrote = recordDiagnosticsToTargets(
             pkg = pkg,
             outcome = outcome,
             nowMonoMs = nowMonoMs,
@@ -659,6 +678,20 @@ class WalletAccessibilityService : AccessibilityService() {
                 }
             }
         )
+        if (wrote) {
+            liveApp.diagnosticLogs.record(
+                category = "A11Y",
+                action = "SCAN",
+                fields = mapOf(
+                    "pkgBucket" to pkgBucket,
+                    "stage" to outcome.stage,
+                    "windowBucket" to outcome.windowClassBucket,
+                    "visitedNodes" to outcome.visitedNodes,
+                    "textCount" to outcome.textCount,
+                    "elapsedMs" to outcome.elapsedMs
+                )
+            )
+        }
     }
 
     internal fun recordWindowState(pkg: String, eventWinId: Int, cls: String): Long {

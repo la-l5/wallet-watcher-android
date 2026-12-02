@@ -538,8 +538,10 @@ object ScreenBillParser {
 
         val choice = findPrimaryAmount(texts, preferSigned = false) ?: return null
         val amount = choice.amount
-        val paymentMethod = findFieldValue(texts, listOf("付款方式", "支付方式", "扣款方式"))
-            ?: texts.firstOrNull { isSafeFallbackPaymentMethodLine(it) }.orEmpty()
+        val paymentMethod = cleanPaymentMethodValue(
+            findFieldValue(texts, listOf("付款方式", "支付方式", "扣款方式"))
+                ?: texts.firstOrNull { isSafeFallbackPaymentMethodLine(it) }.orEmpty()
+        )
         val itemDesc = findFieldValue(texts, listOf("商品", "商品说明"))?.take(32).orEmpty()
         val rawNote = findFieldValue(texts, listOf("备注", "转账说明")).orEmpty()
         val nonMerchantIndices = collectNonMerchantIndices(texts)
@@ -672,7 +674,9 @@ object ScreenBillParser {
             else -> "OUT"
         }
 
-        val paymentMethod = findFieldValue(texts, listOf("支付方式", "付款方式", "收款方式")).orEmpty()
+        val paymentMethod = cleanPaymentMethodValue(
+            findFieldValue(texts, listOf("支付方式", "付款方式", "收款方式")).orEmpty()
+        )
         val itemDesc = findFieldValue(texts, listOf("商品", "商品说明"))?.take(32).orEmpty()
         val rawNote = findFieldValue(texts, listOf("转账说明", "备注")).orEmpty()
         val safeNoteTag = classifySafeNoteTag(rawNote.ifBlank { itemDesc })
@@ -1066,6 +1070,12 @@ object ScreenBillParser {
             return false
         }
         return true
+    }
+
+    internal fun cleanPaymentMethodValue(raw: String): String {
+        return raw.trim()
+            .trimEnd('>', '›', '»', '〉', '》', '→', ' ', '\t')
+            .trim()
     }
 
     private fun isPaymentMethodLine(text: String): Boolean {

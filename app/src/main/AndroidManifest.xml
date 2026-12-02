@@ -75,10 +75,14 @@
                 <data android:scheme="content" android:mimeType="application/zip" />
                 <data android:scheme="content" android:mimeType="application/x-zip-compressed" />
                 <data android:scheme="content" android:mimeType="text/csv" />
+                <data android:scheme="content" android:mimeType="application/csv" />
                 <data android:scheme="content" android:mimeType="text/comma-separated-values" />
+                <data android:scheme="content" android:mimeType="text/x-comma-separated-values" />
                 <data android:scheme="content" android:mimeType="text/tab-separated-values" />
                 <data android:scheme="content" android:mimeType="text/plain" />
                 <data android:scheme="content" android:mimeType="application/vnd.ms-excel" />
+                <data android:scheme="content" android:mimeType="application/x-excel" />
+                <data android:scheme="content" android:mimeType="application/msexcel" />
                 <data android:scheme="content" android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
                 <data android:scheme="content" android:mimeType="application/octet-stream" />
             </intent-filter>
@@ -88,10 +92,14 @@
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="text/csv" />
+                <data android:mimeType="application/csv" />
                 <data android:mimeType="text/comma-separated-values" />
+                <data android:mimeType="text/x-comma-separated-values" />
                 <data android:mimeType="text/tab-separated-values" />
                 <data android:mimeType="text/plain" />
                 <data android:mimeType="application/vnd.ms-excel" />
+                <data android:mimeType="application/x-excel" />
+                <data android:mimeType="application/msexcel" />
                 <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>

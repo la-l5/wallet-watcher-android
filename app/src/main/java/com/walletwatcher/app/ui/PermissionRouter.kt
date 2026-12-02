@@ -57,6 +57,7 @@ object PermissionRouter {
     private const val PREFS_NAME = "wallet_watcher_perm_prefs"
     private const val KEY_OEM_AUTOSTART_VISITED = "oem_autostart_visited"
     private const val KEY_OEM_STEP_ACKNOWLEDGED = "oem_step_acknowledged"
+    private const val KEY_OBSERVED_NOTIF_PREFIX = "observed_real_notif_"
 
     fun isNotificationListenerGranted(context: Context): Boolean {
         val enabled = runCatching {
@@ -90,6 +91,52 @@ object PermissionRouter {
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
         return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+    }
+
+    fun isPostNotificationsGranted(context: Context): Boolean {
+        val enabledInManager = runCatching {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }.getOrDefault(true)
+        if (!enabledInManager) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return runCatching {
+            context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(true)
+    }
+
+    fun isInstallUnknownAppsGranted(context: Context): Boolean {
+        return runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
+    }
+
+    fun recordRealNotificationObserved(context: Context, sourcePackage: String) {
+        if (sourcePackage != ScreenBillParser.PKG_ALIPAY && sourcePackage != ScreenBillParser.PKG_WECHAT) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "$KEY_OBSERVED_NOTIF_PREFIX$sourcePackage"
+        if (!prefs.getBoolean(key, false)) {
+            prefs.edit().putBoolean(key, true).apply()
+        }
+    }
+
+    fun hasObservedRealNotification(context: Context, sourcePackage: String): Boolean {
+        if (sourcePackage != ScreenBillParser.PKG_ALIPAY && sourcePackage != ScreenBillParser.PKG_WECHAT) return false
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean("$KEY_OBSERVED_NOTIF_PREFIX$sourcePackage", false)
+    }
+
+    fun isPackageInstalled(context: Context, targetPackage: String): Boolean {
+        return runCatching {
+            context.packageManager.getApplicationInfo(targetPackage, 0)
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Unified auto-skip filter: returns only the permission keys that are NOT yet granted/completed,
+     * so already-enabled permissions never bother the user while any future permission can plug into the same rule.
+     */
+    fun filterPendingPermissionKeys(entries: List<Pair<String, Boolean>>): List<String> {
+        return entries.filterNot { it.second }.map { it.first }
     }
 
     fun isOemAutoStartVisited(context: Context): Boolean {
@@ -234,8 +281,21 @@ object PermissionRouter {
         }
     }
 
-    fun buildAppDetailsIntent(context: Context): Intent {
+    fun buildAppDetailsIntent(context: Context, targetPackage: String = context.packageName): Intent {
         return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$targetPackage")
+        }
+    }
+
+    fun buildAppNotificationSettingsIntent(targetPackage: String): Intent {
+        return Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, targetPackage)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    fun buildInstallUnknownAppsIntent(context: Context): Intent {
+        return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
             data = Uri.parse("package:${context.packageName}")
         }
     }
@@ -306,8 +366,8 @@ object PermissionRouter {
         }
     }
 
-    fun openAppDetails(context: Context): Boolean {
-        val intent = buildAppDetailsIntent(context).apply {
+    fun openAppDetails(context: Context, targetPackage: String = context.packageName): Boolean {
+        val intent = buildAppDetailsIntent(context, targetPackage).apply {
             if (context !is android.app.Activity) {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -316,6 +376,24 @@ object PermissionRouter {
             context.startActivity(intent)
             true
         }.getOrDefault(false)
+    }
+
+    fun openAppNotificationSettings(context: Context, targetPackage: String): Boolean {
+        return runCatching {
+            context.startActivity(buildAppNotificationSettingsIntent(targetPackage))
+            true
+        }.getOrElse {
+            openAppDetails(context, targetPackage)
+        }
+    }
+
+    fun openInstallUnknownAppsSettings(context: Context): Boolean {
+        return runCatching {
+            context.startActivity(buildInstallUnknownAppsIntent(context))
+            true
+        }.getOrElse {
+            openAppDetails(context)
+        }
     }
 
     fun openOemAutoStartSettings(

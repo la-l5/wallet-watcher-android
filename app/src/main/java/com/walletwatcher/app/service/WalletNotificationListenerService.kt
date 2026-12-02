@@ -106,6 +106,7 @@ class WalletNotificationListenerService : NotificationListenerService() {
         )
 
         app.lastObservedEventAtMs = System.currentTimeMillis()
+        com.walletwatcher.app.ui.PermissionRouter.recordRealNotificationObserved(this, pkg)
         app.appScope.launch {
             runCatching {
                 app.engine.ingestNotification(raw)
