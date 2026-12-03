@@ -46,6 +46,14 @@ internal data class TrailingScanToken(
     val allowMismatchRebind: Boolean = true
 )
 
+internal data class MismatchRebindSlot(
+    val pkg: String,
+    val targetWindowId: Int,
+    val expectedSessionId: Long,
+    val expectedBindGen: Long,
+    val deadlineMonoMs: Long
+)
+
 /**
  * Strictly read-only, opt-in AccessibilityService for WeChat and Alipay payment/receipt/bill detail pages.
  * - XML packageNames locks OS delivery to com.tencent.mm and com.eg.android.AlipayGphone only.
@@ -69,7 +77,6 @@ class WalletAccessibilityService : AccessibilityService() {
     private val scanExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ww-accessibility-scan").apply { isDaemon = true }
     }
-    private val scanInFlight = AtomicBoolean(false)
     private val eventSeqCounter = AtomicLong(0L)
     private val deduplicator = ScreenCaptureDeduplicator()
     private val lifecycleLock = Any()
@@ -81,13 +88,21 @@ class WalletAccessibilityService : AccessibilityService() {
 
     private val windowLock = Any()
     private val windowClassById = LinkedHashMap<Int, String>()
+    // Tracks (pkg, className, sessionId) per explicit windowId (!= -1) so mismatch rebind strictly requires
+    // trustworthy page evidence observed in the SAME package and SAME session (never borrowing -1 fallback).
+    private val windowClassEvidenceById = LinkedHashMap<Int, Triple<String, String, Long>>()
     private val lastUnknownWindowClassByPackage = LinkedHashMap<String, String>()
     private var activeWindowSignature: Pair<Int, String>? = null
     private var windowSessionCounter: Long = 0L
 
     private val scheduleLock = Any()
+    private var scanWorkerBusy: Boolean = false
     private var pendingRescanRunnable: Runnable? = null
     private var pendingRescanToken: TrailingScanToken? = null
+    private var pendingRebindRunnable: Runnable? = null
+    private var pendingRebindSlot: MismatchRebindSlot? = null
+    private var deferredReadyRebindSlot: MismatchRebindSlot? = null
+    private var deferredReadyExpiresMonoMs: Long = 0L
     private var latestAcceptedEventSeq: Long = 0L
 
     private val diagLock = Any()
@@ -140,6 +155,7 @@ class WalletAccessibilityService : AccessibilityService() {
 
     internal fun handleUnbindLifecycle() {
         cancelTrailingScan()
+        cancelPendingWeChatRebind()
         synchronized(lifecycleLock) {
             serviceBound = false
             bindGeneration++
@@ -147,6 +163,7 @@ class WalletAccessibilityService : AccessibilityService() {
         }
         synchronized(windowLock) {
             windowClassById.clear()
+            windowClassEvidenceById.clear()
             lastUnknownWindowClassByPackage.clear()
             activeWindowSignature = null
             windowSessionCounter++
@@ -165,7 +182,9 @@ class WalletAccessibilityService : AccessibilityService() {
         if (pkg !in ScreenBillParser.ALLOWED_PACKAGES) {
             if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 cancelTrailingScan()
+                cancelPendingWeChatRebind()
                 synchronized(windowLock) {
+                    windowClassEvidenceById.clear()
                     lastUnknownWindowClassByPackage.clear()
                     activeWindowSignature = null
                     windowSessionCounter++
@@ -178,7 +197,11 @@ class WalletAccessibilityService : AccessibilityService() {
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val cls = event.className?.toString()
             if (!cls.isNullOrBlank() && !isTransientWidgetClass(cls)) {
-                recordWindowState(pkg, eventWinId, cls)
+                val prevSession = currentSessionId()
+                val newSession = recordWindowState(pkg, eventWinId, cls)
+                if (newSession != prevSession || ScreenBillParser.isBlockedWindowClass(cls)) {
+                    cancelPendingWeChatRebind()
+                }
             }
         } else if (eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             return
@@ -314,12 +337,355 @@ class WalletAccessibilityService : AccessibilityService() {
         }
     }
 
+    internal fun cancelPendingWeChatRebind() {
+        synchronized(scheduleLock) {
+            pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingRebindRunnable = null
+            pendingRebindSlot = null
+            deferredReadyRebindSlot = null
+            deferredReadyExpiresMonoMs = 0L
+        }
+    }
+
+    internal fun currentPendingRebindSlotForTest(): MismatchRebindSlot? {
+        return synchronized(scheduleLock) { pendingRebindSlot }
+    }
+
+    internal fun currentDeferredRebindSlotForTest(): MismatchRebindSlot? {
+        return synchronized(scheduleLock) { deferredReadyRebindSlot }
+    }
+
+    /**
+     * Checks whether [targetWindowId] has trustworthy page-class evidence recorded in the SAME package
+     * and SAME session (never borrowing -1 unknown-windowId fallback or generic OtherUI/BlockedUI classes).
+     * Returns pair of (trustedClassOrNull, rejectStageIfUntrusted).
+     */
+    private fun resolveTrustedRebindEvidenceLocked(
+        pkg: String,
+        targetWindowId: Int,
+        expectedSessionId: Long
+    ): Pair<String?, String> {
+        if (targetWindowId == -1) return null to "rebind_rejected"
+        val evidence = synchronized(windowLock) { windowClassEvidenceById[targetWindowId] }
+            ?: return null to "rebind_rejected"
+        val (evPkg, evCls, evSession) = evidence
+        if (evPkg != pkg || evSession != expectedSessionId) {
+            return null to "rebind_rejected"
+        }
+        if (ScreenBillParser.isBlockedWindowClass(evCls)) {
+            return null to "blocked_window_class"
+        }
+        if (!isTrustedWeChatRebindWindowClass(evCls)) {
+            return null to "rebind_rejected"
+        }
+        return evCls to "ok"
+    }
+
+    /**
+     * Single-slot, fixed-deadline WeChat mismatch recovery coordinator.
+     * - Strictly limited to WeChat and tokens with allowMismatchRebind=true (never rebinds a rebind).
+     * - Requires same-package, same-session trustworthy page class evidence for observedActiveWindowId.
+     * - Repeated mismatch signals for the same active target coalesce without postponing deadlineMonoMs.
+     * - Lock ordering strictly preserves scheduleLock -> lifecycleLock / windowLock.
+     */
+    internal fun tryScheduleWeChatMismatchRebind(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int,
+        nowMonoMs: Long
+    ): Pair<MismatchRebindSlot?, String> {
+        if (!staleToken.allowMismatchRebind) return null to "rebind_rejected"
+        if (staleToken.pkg != ScreenBillParser.PKG_WECHAT) return null to "rebind_rejected"
+        if (observedActiveWindowId == -1 || observedActiveWindowId == staleToken.expectedWindowId) {
+            return null to "rebind_rejected"
+        }
+        return synchronized(scheduleLock) {
+            if (!isBindGenerationActive(staleToken.expectedBindGen)) return@synchronized null to "rebind_rejected"
+            if (currentSessionId() != staleToken.expectedSessionId) return@synchronized null to "rebind_rejected"
+            val (trustedCls, rejectStage) = resolveTrustedRebindEvidenceLocked(
+                pkg = staleToken.pkg,
+                targetWindowId = observedActiveWindowId,
+                expectedSessionId = staleToken.expectedSessionId
+            )
+            if (trustedCls == null) {
+                if (rejectStage == "blocked_window_class") {
+                    pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingRebindRunnable = null
+                    pendingRebindSlot = null
+                    deferredReadyRebindSlot = null
+                    deferredReadyExpiresMonoMs = 0L
+                }
+                return@synchronized null to rejectStage
+            }
+            val existing = pendingRebindSlot
+            if (existing != null &&
+                existing.pkg == staleToken.pkg &&
+                existing.targetWindowId == observedActiveWindowId &&
+                existing.expectedSessionId == staleToken.expectedSessionId &&
+                existing.expectedBindGen == staleToken.expectedBindGen
+            ) {
+                // Coalesce without postponing the original fixed deadline
+                return@synchronized null to "rebind_pending"
+            }
+            val superseded = existing != null
+            pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
+            pendingRebindRunnable = null
+            val newSlot = MismatchRebindSlot(
+                pkg = staleToken.pkg,
+                targetWindowId = observedActiveWindowId,
+                expectedSessionId = staleToken.expectedSessionId,
+                expectedBindGen = staleToken.expectedBindGen,
+                deadlineMonoMs = nowMonoMs + MISMATCH_REBIND_DELAY_MS
+            )
+            pendingRebindSlot = newSlot
+            newSlot to (if (superseded) "rebind_superseded" else "rebind_pending")
+        }
+    }
+
+    internal fun tryAcquireRegularScanWorkerForTest(): Boolean {
+        return synchronized(scheduleLock) {
+            if (scanWorkerBusy) {
+                false
+            } else {
+                scanWorkerBusy = true
+                true
+            }
+        }
+    }
+
+    internal fun isScanWorkerBusyForTest(): Boolean {
+        return synchronized(scheduleLock) { scanWorkerBusy }
+    }
+
+    /**
+     * Atomically acquires the single scan worker OR registers [slot] as a bounded deferred candidate
+     * under the SAME [scheduleLock] critical section (eliminating any lost-handoff race between
+     * busy-check and worker release).
+     * - Lock ordering strictly preserves scheduleLock -> lifecycleLock / windowLock.
+     */
+    internal fun tryAcquireWorkerOrDeferRebindSlot(
+        slot: MismatchRebindSlot,
+        nowMonoMs: Long
+    ): Boolean {
+        return synchronized(scheduleLock) {
+            if (!isBindGenerationActive(slot.expectedBindGen) || currentSessionId() != slot.expectedSessionId) {
+                return@synchronized false
+            }
+            val (trustedCls, _) = resolveTrustedRebindEvidenceLocked(
+                pkg = slot.pkg,
+                targetWindowId = slot.targetWindowId,
+                expectedSessionId = slot.expectedSessionId
+            )
+            if (trustedCls == null) return@synchronized false
+
+            if (!scanWorkerBusy) {
+                scanWorkerBusy = true
+                if (deferredReadyRebindSlot == slot) {
+                    deferredReadyRebindSlot = null
+                    deferredReadyExpiresMonoMs = 0L
+                }
+                true
+            } else {
+                deferredReadyRebindSlot = slot
+                deferredReadyExpiresMonoMs = nowMonoMs + REBIND_BUSY_GRACE_MS
+                false
+            }
+        }
+    }
+
+    /**
+     * Unified worker-exit handoff under the SAME [scheduleLock] critical section.
+     * - If a still-valid, non-expired deferred rebind slot is waiting, pops it and keeps
+     *   [scanWorkerBusy]=true (transferring ownership seamlessly with zero gap).
+     * - Otherwise clears [scanWorkerBusy]=false and returns null.
+     */
+    internal fun releaseWorkerAndPopDeferredRebind(nowMonoMs: Long): MismatchRebindSlot? {
+        return synchronized(scheduleLock) {
+            val candidate = deferredReadyRebindSlot
+            val expiresAt = deferredReadyExpiresMonoMs
+            deferredReadyRebindSlot = null
+            deferredReadyExpiresMonoMs = 0L
+            if (candidate != null &&
+                nowMonoMs <= expiresAt &&
+                isBindGenerationActive(candidate.expectedBindGen) &&
+                currentSessionId() == candidate.expectedSessionId
+            ) {
+                val (trustedCls, _) = resolveTrustedRebindEvidenceLocked(
+                    pkg = candidate.pkg,
+                    targetWindowId = candidate.targetWindowId,
+                    expectedSessionId = candidate.expectedSessionId
+                )
+                if (trustedCls != null) {
+                    // Ownership transfers directly to the relayed rebind worker (scanWorkerBusy stays true)
+                    return@synchronized candidate
+                }
+            }
+            scanWorkerBusy = false
+            null
+        }
+    }
+
+    private fun scheduleWeChatMismatchRebindOnMain(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int
+    ) {
+        val nowMono = SystemClock.elapsedRealtime()
+        val (slot, stage) = tryScheduleWeChatMismatchRebind(staleToken, observedActiveWindowId, nowMono)
+        if (slot == null) {
+            if (stage == "rebind_pending") {
+                appOrNull?.diagnosticLogs?.record(
+                    category = "A11Y",
+                    action = "SCAN",
+                    fields = mapOf("pkgBucket" to "WECHAT", "stage" to stage, "windowBucket" to "None")
+                )
+            }
+            return
+        }
+        val delayMs = (slot.deadlineMonoMs - SystemClock.elapsedRealtime()).coerceAtLeast(20L)
+        val postAction = Runnable {
+            synchronized(scheduleLock) {
+                if (pendingRebindSlot != slot) return@Runnable
+                val runnable = Runnable {
+                    val shouldExecute = synchronized(scheduleLock) {
+                        if (pendingRebindSlot == slot) {
+                            pendingRebindRunnable = null
+                            pendingRebindSlot = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!shouldExecute) return@Runnable
+                    dispatchWeChatRebindWorker(slot)
+                }
+                pendingRebindRunnable = runnable
+                mainHandler.postDelayed(runnable, delayMs)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            postAction.run()
+        } else {
+            mainHandler.post(postAction)
+        }
+    }
+
+    private fun dispatchWeChatRebindWorker(slot: MismatchRebindSlot) {
+        val nowMono = SystemClock.elapsedRealtime()
+        if (!tryAcquireWorkerOrDeferRebindSlot(slot, nowMono)) {
+            return
+        }
+        submitAcquiredWeChatRebindWorker(slot, nowMono)
+    }
+
+    private fun submitAcquiredWeChatRebindWorker(slot: MismatchRebindSlot, startMonoMs: Long) {
+        lastScanMonotonicMs = startMonoMs
+        val submitted = runCatching {
+            scanExecutor.execute {
+                var relayedSlot: MismatchRebindSlot? = null
+                try {
+                    val nowWallMs = System.currentTimeMillis()
+                    val execMonoMs = SystemClock.elapsedRealtime()
+                    val rawRoot = resolveActiveTargetRoot(
+                        eventPackage = slot.pkg,
+                        expectedWindowId = slot.targetWindowId,
+                        isTrailing = true,
+                        allowMismatchRebind = false
+                    )
+                    val wrapped = rawRoot?.let { AndroidAccessibleNode(it) }
+                    val outcome = try {
+                        executeWeChatRebind(
+                            slot = slot,
+                            activeRoot = wrapped,
+                            nowMs = nowWallMs
+                        )
+                    } finally {
+                        wrapped?.recycleSafely()
+                    }
+                    if (outcome.stage != "left_target_app" && outcome.stage != "stale_session") {
+                        recordLiveDiagnostics(slot.pkg, outcome, execMonoMs)
+                    }
+                } finally {
+                    relayedSlot = releaseWorkerAndPopDeferredRebind(SystemClock.elapsedRealtime())
+                }
+                relayedSlot?.let { next ->
+                    submitAcquiredWeChatRebindWorker(next, SystemClock.elapsedRealtime())
+                }
+            }
+            true
+        }.getOrDefault(false)
+        if (!submitted) {
+            synchronized(scheduleLock) {
+                scanWorkerBusy = false
+            }
+        }
+    }
+
+    /**
+     * Pure testable executor for a fired WeChat mismatch recovery slot.
+     * - Re-verifies bind generation, session, same-package/same-session trustworthy class evidence BEFORE reading any node text,
+     *   active target pkg/windowId, and non-BlockedUI class for targetWindowId (never borrows -1 fallback).
+     * - Runs strictly with allowMismatchRebind=false so a rebind can NEVER trigger another rebind.
+     */
+    internal fun executeWeChatRebind(
+        slot: MismatchRebindSlot,
+        activeRoot: AccessibleNode?,
+        nowMs: Long,
+        onCaptureAccepted: ((com.walletwatcher.app.core.ScreenBillCapture, Long) -> Unit)? = null
+    ): ScreenProcessOutcome {
+        val (trustedClass, rejectStage) = synchronized(scheduleLock) {
+            if (!isBindGenerationActive(slot.expectedBindGen) || currentSessionId() != slot.expectedSessionId) {
+                return@synchronized null to "stale_session"
+            }
+            resolveTrustedRebindEvidenceLocked(
+                pkg = slot.pkg,
+                targetWindowId = slot.targetWindowId,
+                expectedSessionId = slot.expectedSessionId
+            )
+        }
+        if (trustedClass == null) {
+            val bucket = if (rejectStage == "blocked_window_class") "BlockedUI" else "None"
+            return ScreenProcessOutcome(false, rejectStage, bucket, 0, 0, 0L)
+        }
+        if (activeRoot == null) {
+            return ScreenProcessOutcome(false, "rebind_active_changed", "None", 0, 0, 0L)
+        }
+        if (activeRoot.packageName != slot.pkg) {
+            return ScreenProcessOutcome(false, "left_target_app", "None", 0, 0, 0L)
+        }
+        if (activeRoot.windowId == -1 || activeRoot.windowId != slot.targetWindowId) {
+            return ScreenProcessOutcome(false, "rebind_active_changed", "None", 0, 0, 0L)
+        }
+        val seq = synchronized(scheduleLock) { latestAcceptedEventSeq }
+        val rebindToken = TrailingScanToken(
+            pkg = slot.pkg,
+            expectedWindowId = slot.targetWindowId,
+            expectedSessionId = slot.expectedSessionId,
+            eventSeq = seq,
+            expectedBindGen = slot.expectedBindGen,
+            allowMismatchRebind = false
+        )
+        return evaluateBoundRoot(
+            token = rebindToken,
+            rootNode = activeRoot,
+            isTrailing = true,
+            nowMs = nowMs,
+            onCaptureAccepted = onCaptureAccepted
+        )
+    }
+
     private fun dispatchBackgroundScan(
         token: TrailingScanToken,
         isTrailing: Boolean,
         scheduleSettleOnMiss: Boolean
     ) {
-        if (!scanInFlight.compareAndSet(false, true)) {
+        val acquired = synchronized(scheduleLock) {
+            if (scanWorkerBusy) {
+                false
+            } else {
+                scanWorkerBusy = true
+                true
+            }
+        }
+        if (!acquired) {
             // Another scan is currently running on the single worker thread: coalesce into one trailing scan
             scheduleTrailingScanOnMain(delayMs = CONTENT_SCAN_THROTTLE_MS, token = token)
             return
@@ -328,14 +694,16 @@ class WalletAccessibilityService : AccessibilityService() {
         val submitted = runCatching {
             scanExecutor.execute {
                 var shouldScheduleSettle = false
-                var mismatchRebindToken: TrailingScanToken? = null
+                var rebindObservedWindowId = -1
+                var relayedSlot: MismatchRebindSlot? = null
                 try {
                     val outcome = scanLiveWindowWorker(token = token, isTrailing = isTrailing)
-                    if (!isTrailing && outcome.stage == "window_id_mismatch") {
-                        mismatchRebindToken = buildMismatchRebindToken(
-                            staleToken = token,
-                            observedActiveWindowId = outcome.observedActiveWindowId
-                        )
+                    if (token.allowMismatchRebind &&
+                        token.pkg == ScreenBillParser.PKG_WECHAT &&
+                        outcome.stage == "window_id_mismatch" &&
+                        outcome.observedActiveWindowId != -1
+                    ) {
+                        rebindObservedWindowId = outcome.observedActiveWindowId
                     }
                     shouldScheduleSettle = scheduleSettleOnMiss &&
                         token.expectedWindowId != -1 &&
@@ -347,12 +715,16 @@ class WalletAccessibilityService : AccessibilityService() {
                         isBindGenerationActive(token.expectedBindGen) &&
                         currentSessionId() == token.expectedSessionId
                 } finally {
-                    scanInFlight.set(false)
+                    relayedSlot = releaseWorkerAndPopDeferredRebind(SystemClock.elapsedRealtime())
                 }
-                if (mismatchRebindToken != null) {
-                    // Old mismatched request is discarded; schedule one fresh request bound to the active windowId
-                    // without inheriting any stale window class or whitelist decision.
-                    scheduleTrailingScanOnMain(delayMs = MISMATCH_REBIND_DELAY_MS, token = mismatchRebindToken)
+                if (relayedSlot != null) {
+                    submitAcquiredWeChatRebindWorker(relayedSlot!!, SystemClock.elapsedRealtime())
+                } else if (rebindObservedWindowId != -1) {
+                    // Isolated single-slot, fixed-deadline WeChat recovery; never competes with pendingRescanToken
+                    scheduleWeChatMismatchRebindOnMain(
+                        staleToken = token,
+                        observedActiveWindowId = rebindObservedWindowId
+                    )
                 } else if (shouldScheduleSettle) {
                     // Routed back to main thread and ordered atomically under scheduleLock so an older scan
                     // can NEVER cancel or replace a newer window/event's scheduled rescan.
@@ -362,7 +734,9 @@ class WalletAccessibilityService : AccessibilityService() {
             true
         }.getOrDefault(false)
         if (!submitted) {
-            scanInFlight.set(false)
+            synchronized(scheduleLock) {
+                scanWorkerBusy = false
+            }
         }
     }
 
@@ -398,7 +772,8 @@ class WalletAccessibilityService : AccessibilityService() {
         val root = resolveActiveTargetRoot(
             eventPackage = token.pkg,
             expectedWindowId = token.expectedWindowId,
-            isTrailing = isTrailing
+            isTrailing = isTrailing,
+            allowMismatchRebind = token.allowMismatchRebind
         )
         if (root == null) {
             val outcome = ScreenProcessOutcome(
@@ -444,7 +819,8 @@ class WalletAccessibilityService : AccessibilityService() {
     private fun resolveActiveTargetRoot(
         eventPackage: String,
         expectedWindowId: Int,
-        isTrailing: Boolean
+        isTrailing: Boolean,
+        allowMismatchRebind: Boolean = false
     ): AccessibilityNodeInfo? {
         if (isTrailing && expectedWindowId == -1) return null
         val active = runCatching { rootInActiveWindow }.getOrNull()
@@ -464,6 +840,15 @@ class WalletAccessibilityService : AccessibilityService() {
                 return matchedActive
             }
             if (isTrailing) {
+                if (allowMismatchRebind &&
+                    eventPackage == ScreenBillParser.PKG_WECHAT &&
+                    activePkg == eventPackage &&
+                    active.windowId != -1
+                ) {
+                    // Hand off active root so evaluateBoundRoot emits window_id_mismatch with observedActiveWindowId
+                    // for one-shot WeChat recovery (rebind scans run with allowMismatchRebind=false and fail closed).
+                    return active
+                }
                 recycleNodeSafely(active)
                 return null
             }
@@ -483,15 +868,26 @@ class WalletAccessibilityService : AccessibilityService() {
         val winList = runCatching { windows }.getOrNull() ?: return null
         var matched: AccessibilityNodeInfo? = null
         try {
+            // Check window metadata BEFORE touching w.root: reject multi-window active-app ambiguity
+            var activeAppCount = 0
+            var candidateWindow: AccessibilityWindowInfo? = null
             for (w in winList) {
-                if (matched != null) continue
                 if (!w.isActive) continue
-                val r = runCatching { w.root }.getOrNull() ?: continue
-                val rPkg = r.packageName?.toString()
-                if (rPkg == eventPackage && (w.id == expectedWindowId || r.windowId == expectedWindowId)) {
-                    matched = r
-                } else {
-                    recycleNodeSafely(r)
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                activeAppCount++
+                if (w.id == expectedWindowId && candidateWindow == null) {
+                    candidateWindow = w
+                }
+            }
+            if (activeAppCount == 1 && candidateWindow != null) {
+                val r = runCatching { candidateWindow.root }.getOrNull()
+                if (r != null) {
+                    val rPkg = r.packageName?.toString()
+                    if (rPkg == eventPackage && r.windowId == expectedWindowId) {
+                        matched = r
+                    } else {
+                        recycleNodeSafely(r)
+                    }
                 }
             }
         } finally {
@@ -696,21 +1092,26 @@ class WalletAccessibilityService : AccessibilityService() {
 
     internal fun recordWindowState(pkg: String, eventWinId: Int, cls: String): Long {
         return synchronized(windowLock) {
+            val sig = eventWinId to cls
+            if (activeWindowSignature != sig) {
+                activeWindowSignature = sig
+                windowSessionCounter++
+            }
             if (eventWinId != -1) {
                 windowClassById[eventWinId] = cls
+                windowClassEvidenceById[eventWinId] = Triple(pkg, cls, windowSessionCounter)
                 lastUnknownWindowClassByPackage.remove(pkg)
                 while (windowClassById.size > 16) {
                     val oldest = windowClassById.keys.firstOrNull() ?: break
                     windowClassById.remove(oldest)
                 }
+                while (windowClassEvidenceById.size > 16) {
+                    val oldest = windowClassEvidenceById.keys.firstOrNull() ?: break
+                    windowClassEvidenceById.remove(oldest)
+                }
             } else {
                 // Only record package-level fallback when ROM omits windowId (-1) on state events
                 lastUnknownWindowClassByPackage[pkg] = cls
-            }
-            val sig = eventWinId to cls
-            if (activeWindowSignature != sig) {
-                activeWindowSignature = sig
-                windowSessionCounter++
             }
             windowSessionCounter
         }
@@ -989,9 +1390,17 @@ class WalletAccessibilityService : AccessibilityService() {
         private const val CONTENT_SCAN_THROTTLE_MS = 250L
         private const val STATE_SCAN_MIN_INTERVAL_MS = 120L
         private const val MISMATCH_REBIND_DELAY_MS = 120L
+        internal const val REBIND_BUSY_GRACE_MS = 1_500L
         private const val SETTLE_RESCAN_DELAY_MS = 350L
         internal const val GLOBAL_DIAG_LOG_INTERVAL_MS = 10_000L
         internal const val PER_KEY_DIAG_LOG_INTERVAL_MS = 30_000L
+
+        internal fun isTrustedWeChatRebindWindowClass(className: String?): Boolean {
+            if (className.isNullOrBlank()) return false
+            if (ScreenBillParser.isBlockedWindowClass(className)) return false
+            val bucket = classifyWindowClassBucket(className)
+            return bucket != "None" && bucket != "BlockedUI" && bucket != "OtherUI"
+        }
 
         /**
          * Maps an external AccessibilityEvent className into a strictly closed set of constant buckets.

@@ -103,6 +103,37 @@ class DiagnosticLogBuffer(
             .mapNotNull { reprojectSanitizedTxLine(it.trim()) }
             .take(40)
             .toList()
+        val aggregatedTxLines = LinkedHashMap<String, Int>()
+        for (line in safeTxLines) {
+            aggregatedTxLines[line] = (aggregatedTxLines[line] ?: 0) + 1
+        }
+
+        data class FoldedEvent(val lastTsMs: Long, val key: String, val count: Int)
+        val foldedEvents = ArrayList<FoldedEvent>()
+        for (ev in events) {
+            val kv = if (ev.fields.isEmpty()) "" else " " + ev.fields.entries.joinToString(" ") { "${it.key}=${it.value}" }
+            val key = "[${ev.category}] ${ev.action}$kv"
+            val prev = foldedEvents.lastOrNull()
+            if (prev != null && prev.key == key) {
+                foldedEvents[foldedEvents.lastIndex] = prev.copy(lastTsMs = ev.timestampMs, count = prev.count + 1)
+            } else {
+                foldedEvents.add(FoldedEvent(ev.timestampMs, key, 1))
+            }
+        }
+        val visibleEvents = foldedEvents.takeLast(30)
+
+        data class FoldedAudit(val firstTsMs: Long, val code: String, val count: Int)
+        val foldedAudits = ArrayList<FoldedAudit>()
+        for (log in recentAudit) {
+            val code = projectAuditStage(log.stage)
+            val prev = foldedAudits.lastOrNull()
+            if (prev != null && prev.code == code) {
+                foldedAudits[foldedAudits.lastIndex] = prev.copy(count = prev.count + 1)
+            } else {
+                foldedAudits.add(FoldedAudit(log.createdAtMs, code, 1))
+            }
+        }
+        val visibleAudits = foldedAudits.take(30)
 
         return buildString {
             appendLine("=== Wallet Watcher 脱敏诊断包 ===")
@@ -113,35 +144,40 @@ class DiagnosticLogBuffer(
             appendLine("listener=${env.listenerConnected} a11y=${env.accessibilityConnected} ignoreBatteryOpt=${env.ignoringBatteryOpt} aiMode=$safeAiMode")
             appendLine("ledger: active=${env.totalActiveTx.coerceAtLeast(0)} needsReview=${env.needsReviewTx.coerceAtLeast(0)} ignored=${env.ignoredTx.coerceAtLeast(0)} lastExit=$safeExitCode")
             appendLine()
-            appendLine("[2. 结构化事件环形缓冲 (${events.size}/$capacity)]")
-            if (events.isEmpty()) {
+            appendLine("[2. 结构化事件环形缓冲 (${events.size}/$capacity，已折叠重复)]")
+            if (visibleEvents.isEmpty()) {
                 appendLine("(暂无结构化事件)")
             } else {
-                for (ev in events.takeLast(80)) {
-                    val ts = fmt.format(Date(ev.timestampMs))
-                    val kv = if (ev.fields.isEmpty()) "" else " " + ev.fields.entries.joinToString(" ") { "${it.key}=${it.value}" }
-                    appendLine("$ts [${ev.category}] ${ev.action}$kv")
+                for (ev in visibleEvents) {
+                    val ts = fmt.format(Date(ev.lastTsMs))
+                    val suffix = if (ev.count > 1) " (x${ev.count})" else ""
+                    appendLine("$ts ${ev.key}$suffix")
                 }
             }
             appendLine()
-            appendLine("[3. 引擎审计阶段流 (仅闭集阶段码与频次，不导出原文；最近 ${recentAudit.size} 条)]")
-            if (recentAudit.isEmpty()) {
+            appendLine("[3. 引擎审计阶段流 (闭集汇总 + 折叠近 ${visibleAudits.size} 段)]")
+            if (visibleAudits.isEmpty()) {
                 appendLine("(暂无引擎审计记录)")
             } else {
                 val summaryStr = stageCounts.entries.joinToString(" ") { "${it.key}=${it.value}" }
                 appendLine("stageCounts: $summaryStr")
-                for (log in recentAudit) {
-                    val ts = fmt.format(Date(log.createdAtMs))
-                    val code = projectAuditStage(log.stage)
-                    appendLine("$ts [$code] ${AUDIT_STAGE_TEMPLATES[code] ?: "engine_event"}")
+                for (row in visibleAudits) {
+                    val ts = fmt.format(Date(row.firstTsMs))
+                    val suffix = if (row.count > 1) " (x${row.count})" else ""
+                    appendLine("$ts [${row.code}] ${AUDIT_STAGE_TEMPLATES[row.code] ?: "engine_event"}$suffix")
                 }
             }
             appendLine()
-            appendLine("[4. 脱敏账单摘要 (仅方向/状态/币种/合并数，共 ${safeTxLines.size} 条)]")
-            if (safeTxLines.isEmpty()) {
+            appendLine("[4. 脱敏账单摘要 (聚合共 ${safeTxLines.size} 条)]")
+            if (aggregatedTxLines.isEmpty()) {
                 appendLine("(暂无活跃账单)")
             } else {
-                safeTxLines.forEach { appendLine(it) }
+                aggregatedTxLines.entries
+                    .sortedByDescending { it.value }
+                    .forEach { (line, count) ->
+                        val suffix = if (count > 1) " (x$count)" else ""
+                        appendLine("$line$suffix")
+                    }
             }
         }.trimEnd()
     }
@@ -192,6 +228,7 @@ class DiagnosticLogBuffer(
         private val ALLOWED_CATEGORIES = setOf("INTENT", "OCR", "USER_OP", "LEDGER", "SYSTEM", "A11Y", "NOTIFY", "PERM")
         private val ALLOWED_ACTIONS = setOf(
             "EXTERNAL_INTAKE", "EXTERNAL_INTAKE_IGNORED",
+            "WECHAT_LINK_DETECTED", "WECHAT_LINK_CONFIRMED", "WECHAT_LINK_CANCELLED", "WECHAT_LINK_DOWNLOAD",
             "COMMIT", "UNDO", "EDIT", "IGNORE", "RESCUE", "MERGE", "SPLIT", "EXPORT",
             "SCAN", "INGEST", "SKIP", "REJECT", "OPEN_SETTINGS"
         )
@@ -207,7 +244,9 @@ class DiagnosticLogBuffer(
             "EDIT", "IGNORE", "RESTORE", "RESCUE", "SPLIT", "MERGE", "OFFICIAL_MERGE", "UNDO"
         )
         private val ALLOWED_ERROR_CODES = setOf(
-            "NONE", "TIMEOUT", "SECURITY", "OOM", "UNSUPPORTED", "CANCELLED", "IO_ERROR"
+            "NONE", "TIMEOUT", "SECURITY", "OOM", "UNSUPPORTED", "CANCELLED", "IO_ERROR",
+            "INVALID_URL", "REDIRECT_BLOCKED", "HTTP_ERROR", "HTML_OR_JSON_REJECTED",
+            "ENCRYPTED_ARCHIVE", "SIZE_EXCEEDED", "NETWORK_ERROR", "PARSE_FAILED", "BUSY"
         )
         private val ALLOWED_WINDOW_BUCKETS = setOf(
             "None", "BlockedUI", "WalletOrderUI", "RemittanceUI", "LuckyMoneyUI",
@@ -218,6 +257,7 @@ class DiagnosticLogBuffer(
             "unsafe_snapshot", "disallowed_event_package", "null_root",
             "root_package_mismatch", "window_id_mismatch", "blocked_window_class",
             "budget_truncated", "truncated", "password_field", "child_read_error",
+            "rebind_pending", "rebind_superseded", "rebind_active_changed", "rebind_accepted", "rebind_rejected",
             "no_uri", "unsupported_uri", "other"
         )
         private val ALLOWED_SCHEMES = setOf("CONTENT", "FILE", "HTTP", "EMPTY", "OTHER")

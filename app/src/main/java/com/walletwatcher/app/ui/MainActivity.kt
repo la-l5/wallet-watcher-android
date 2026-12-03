@@ -73,6 +73,9 @@ import com.walletwatcher.app.core.TransactionSource
 import com.walletwatcher.app.core.TransactionSourceLink
 import com.walletwatcher.app.core.TxDirection
 import com.walletwatcher.app.core.TxStatus
+import com.walletwatcher.app.core.ValidatedWeChatBillLink
+import com.walletwatcher.app.core.WeChatBillLinkDownloader
+import com.walletwatcher.app.core.WeChatLinkDownloadResult
 import com.walletwatcher.app.core.UpdateCheckResult
 import com.walletwatcher.app.core.UserProfile
 import com.walletwatcher.app.core.VerifiedApkArchive
@@ -128,6 +131,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var adapter: TransactionAdapter
 
     private var ocrJob: kotlinx.coroutines.Job? = null
+    private var wechatLinkJob: kotlinx.coroutines.Job? = null
+    private val activeWeChatLinkAbort = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
     private val ocrBatchBusy = AtomicBoolean(false)
     private val externalBillIntakeBusy = AtomicBoolean(false)
 
@@ -338,6 +343,10 @@ class MainActivity : AppCompatActivity() {
         refreshJob?.cancel()
         updateJob?.cancel()
         ocrJob?.cancel()
+        activeWeChatLinkAbort.getAndSet(null)?.let { abortFn ->
+            app.appScope.launch(Dispatchers.IO) { runCatching { abortFn() } }
+        }
+        wechatLinkJob?.cancel()
         pendingInstallArchive = null
         screenJob.cancel()
         pendingBackupPassword?.fill('\u0000')
@@ -879,8 +888,8 @@ class MainActivity : AppCompatActivity() {
                 styleBadge(tvStepPayAppNotifyStatus, "一键直达", R.color.status_opt_bg, R.color.status_opt_text)
                 tvStepPayAppNotifyDesc.text = "系统禁止读取其他 App 通知开关，花呗/免密漏记或未收到推送时，可一键直达其系统通知设置页开启。"
             }
-            btnOpenAlipayNotify.text = if (hasAlipayNotif) "支付宝通知（曾收到）" else "直达支付宝通知 →"
-            btnOpenWeChatNotify.text = if (hasWeChatNotif) "微信通知（曾收到）" else "直达微信通知 →"
+            btnOpenAlipayNotify.text = if (hasAlipayNotif) "支付宝通知 ✓" else "去开支付宝通知"
+            btnOpenWeChatNotify.text = if (hasWeChatNotif) "微信通知 ✓" else "去开微信通知"
             btnOpenOwnPostNotify.visibility = if (!ownPostNotifGranted) View.VISIBLE else View.GONE
             btnOpenInstallUnknownApps.visibility = if (!installUnknownGranted) View.VISIBLE else View.GONE
 
@@ -1778,20 +1787,49 @@ class MainActivity : AppCompatActivity() {
             ?: ""
         val batch = ExternalIntentGuard.extractSafeBatch(incoming, packageName)
         if (batch == null) {
+            val sharedText = if (rawAction == Intent.ACTION_SEND &&
+                rawMime.substringBefore(';').trim().equals("text/plain", ignoreCase = true)
+            ) {
+                incoming?.getStringExtra(Intent.EXTRA_TEXT)
+            } else {
+                null
+            }
+            // Consume intent immediately before showing any UI so rotation/recreation never replays it
+            incoming?.action = Intent.ACTION_MAIN
+            incoming?.data = null
+            incoming?.clipData = null
+            incoming?.removeExtra(Intent.EXTRA_TEXT)
+            incoming?.removeExtra(Intent.EXTRA_STREAM)
+
+            val validatedWeChatLink = WeChatBillLinkDownloader.parseAndValidateSharedText(sharedText)
+            if (validatedWeChatLink != null) {
+                app.diagnosticLogs.record(
+                    category = "INTENT",
+                    action = "WECHAT_LINK_DETECTED",
+                    fields = mapOf("intentAction" to rawAction, "mime" to rawMime)
+                )
+                showWeChatBillLinkConfirmDialog(validatedWeChatLink)
+                return
+            }
+
+            val isWebUrl = WeChatBillLinkDownloader.looksLikeWebUrlText(sharedText)
             app.diagnosticLogs.record(
                 category = "INTENT",
                 action = "EXTERNAL_INTAKE_IGNORED",
                 fields = mapOf(
                     "intentAction" to rawAction,
                     "mime" to rawMime,
-                    "scheme" to rawScheme,
-                    "stage" to "no_uri"
+                    "scheme" to if (isWebUrl) "HTTP" else rawScheme,
+                    "stage" to if (isWebUrl) "unsupported_uri" else "no_uri"
                 )
             )
-            incoming?.action = Intent.ACTION_MAIN
             Toast.makeText(
                 this,
-                "未收到可读取的外部文件，请在微信内先下载原文件后重试，或在主界面点「导入账单」",
+                if (isWebUrl) {
+                    "收到的是网页链接而非账单文件，请先用浏览器下载 .xlsx/.csv 后，在主界面点「导入账单」"
+                } else {
+                    "未收到可读取的外部文件，请在微信内先下载原文件后重试，或在主界面点「导入账单」"
+                },
                 Toast.LENGTH_LONG
             ).show()
             return
@@ -1903,6 +1941,159 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (!handedOffToDialog) {
                     externalBillIntakeBusy.set(false)
+                }
+            }
+        }
+    }
+
+    /**
+     * Strictly opt-in manual fallback for WeChat official bill download links (`tenpay.wechatpay.cn`).
+     * - Zero network requests occur before the user explicitly taps "下载并导入".
+     * - Single in-flight guard prevents duplicate/concurrent downloads; cancelling releases all resources.
+     */
+    private fun showWeChatBillLinkConfirmDialog(link: ValidatedWeChatBillLink) {
+        if (!externalBillIntakeBusy.compareAndSet(false, true)) {
+            app.diagnosticLogs.record(
+                category = "INTENT",
+                action = "WECHAT_LINK_DOWNLOAD",
+                fields = mapOf("outcome" to "REJECTED", "errorCode" to "BUSY")
+            )
+            Toast.makeText(this, "正在处理上一份外部账单，请先完成或取消", Toast.LENGTH_LONG).show()
+            return
+        }
+        val confirmed = AtomicBoolean(false)
+        AlertDialog.Builder(this)
+            .setTitle("直连下载微信官方账单？")
+            .setMessage(
+                "检测到微信官方账单下载链接（tenpay.wechatpay.cn）。\n\n" +
+                    "点击「下载并导入」后，本应用将仅本次直连腾讯官方服务器拉取该账单并完全在本地离线解析入账，不经过任何第三方，不保存链接。\n\n" +
+                    "说明：若腾讯要求登录态或返回加密压缩包，将自动停止并引导你用浏览器下载后手动导入。"
+            )
+            .setPositiveButton("下载并导入") { _, _ ->
+                if (!confirmed.compareAndSet(false, true)) return@setPositiveButton
+                app.diagnosticLogs.record(category = "INTENT", action = "WECHAT_LINK_CONFIRMED")
+                startWeChatBillLinkDownload(link)
+            }
+            .setNegativeButton("取消") { _, _ ->
+                if (confirmed.compareAndSet(false, true)) {
+                    externalBillIntakeBusy.set(false)
+                    app.diagnosticLogs.record(category = "INTENT", action = "WECHAT_LINK_CANCELLED")
+                    Toast.makeText(this, "已取消下载微信账单", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setOnCancelListener {
+                if (confirmed.compareAndSet(false, true)) {
+                    externalBillIntakeBusy.set(false)
+                    app.diagnosticLogs.record(category = "INTENT", action = "WECHAT_LINK_CANCELLED")
+                }
+            }
+            .show()
+    }
+
+    private fun startWeChatBillLinkDownload(link: ValidatedWeChatBillLink) {
+        val cancelledByUser = AtomicBoolean(false)
+        fun triggerCancel() {
+            cancelledByUser.set(true)
+            activeWeChatLinkAbort.getAndSet(null)?.let { abortFn ->
+                // Run socket disconnect/close strictly off the main thread
+                app.appScope.launch(Dispatchers.IO) { runCatching { abortFn() } }
+            }
+            wechatLinkJob?.cancel()
+        }
+        val loadingDialog = AlertDialog.Builder(this)
+            .setTitle("正在直连下载微信账单")
+            .setMessage("正在从 tenpay.wechatpay.cn 获取账单并在本地解析，请稍候…")
+            .setNegativeButton("取消") { _, _ -> triggerCancel() }
+            .setCancelable(true)
+            .setOnCancelListener { triggerCancel() }
+            .show()
+
+        wechatLinkJob?.cancel()
+        wechatLinkJob = screenScope.launch {
+            val startMs = System.currentTimeMillis()
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    WeChatBillLinkDownloader.downloadAndParse(
+                        link = link,
+                        profile = app.engine.profile,
+                        isCancelled = { cancelledByUser.get() || !isActive },
+                        onAbortHandle = { abortFn ->
+                            activeWeChatLinkAbort.set(abortFn)
+                            if (cancelledByUser.get() || !isActive) {
+                                activeWeChatLinkAbort.getAndSet(null)?.invoke()
+                            }
+                        }
+                    )
+                }
+                val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                when (result) {
+                    is WeChatLinkDownloadResult.Success -> {
+                        if (cancelledByUser.get() || !isActive) return@launch
+                        val report = withContext(Dispatchers.IO) {
+                            app.engine.importOfficialBillDocument(result.document)
+                        }
+                        app.diagnosticLogs.record(
+                            category = "INTENT",
+                            action = "WECHAT_LINK_DOWNLOAD",
+                            fields = mapOf(
+                                "outcome" to "OK",
+                                "elapsedMs" to elapsedMs
+                            )
+                        )
+                        withContext(Dispatchers.Main) {
+                            runCatching { loadingDialog.dismiss() }
+                            if (!isDestroyed && !isFinishing) {
+                                refreshUi()
+                                AlertDialog.Builder(this@MainActivity)
+                                    .setTitle("微信官方账单导入完成")
+                                    .setMessage(
+                                        "已直连解析并入账（纯本地离线计算）：\n\n" +
+                                            "新增入账：${report.insertedCount} 笔\n" +
+                                            "补全已有：${report.backfilledCount} 笔\n" +
+                                            "重复跳过：${report.skippedDuplicateCount} 笔\n" +
+                                            "待核对：${report.needsReviewCount} 笔"
+                                    )
+                                    .setPositiveButton("确定", null)
+                                    .show()
+                            }
+                        }
+                    }
+                    is WeChatLinkDownloadResult.Failure -> {
+                        app.diagnosticLogs.record(
+                            category = "INTENT",
+                            action = "WECHAT_LINK_DOWNLOAD",
+                            fields = mapOf(
+                                "outcome" to if (result.errorCode.diagCode == "CANCELLED") "REJECTED" else "ERROR",
+                                "errorCode" to result.errorCode.diagCode,
+                                "elapsedMs" to elapsedMs
+                            )
+                        )
+                        withContext(Dispatchers.Main) {
+                            runCatching { loadingDialog.dismiss() }
+                            if (!isDestroyed && !isFinishing && result.errorCode.diagCode != "CANCELLED") {
+                                AlertDialog.Builder(this@MainActivity)
+                                    .setTitle("直连下载未完成")
+                                    .setMessage(result.errorCode.userMessage)
+                                    .setPositiveButton("用浏览器打开原链接") { _, _ ->
+                                        runCatching {
+                                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(link.canonicalUrl))
+                                                .addCategory(Intent.CATEGORY_BROWSABLE)
+                                            startActivity(viewIntent)
+                                        }.onFailure {
+                                            Toast.makeText(this@MainActivity, "未找到可用浏览器，请回到微信内用浏览器打开", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                    .setNegativeButton("关闭", null)
+                                    .show()
+                            }
+                        }
+                    }
+                }
+            } finally {
+                activeWeChatLinkAbort.set(null)
+                externalBillIntakeBusy.set(false)
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    runCatching { loadingDialog.dismiss() }
                 }
             }
         }
