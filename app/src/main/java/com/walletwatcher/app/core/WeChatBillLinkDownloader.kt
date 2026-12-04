@@ -131,8 +131,8 @@ internal fun interface WeChatBillHttpTransport {
 /**
  * Strictly opt-in, manual-only downloader for WeChat official bill links shared via ACTION_SEND + text/plain.
  * - Zero network requests ever occur before explicit user confirmation.
- * - Reconstructs the request URL strictly from constants:
- *   `https://tenpay.wechatpay.cn/userroll/userbilldownload/downloadfile?encrypted=<validatedToken>`
+ * - Reconstructs the request URL strictly from constants and validated query key/token:
+ *   `https://tenpay.wechatpay.cn/userroll/userbilldownload/downloadfile?<validatedKey>=<validatedToken>`
  * - Disables all automatic redirects, uses standard platform TLS verification, sends zero cookies/credentials,
  *   enforces hard 16 MiB bounded streaming read and wall-clock deadline with active connection abort,
  *   uses API-26-safe empty streams for non-200 responses, and verifies WeChat official bill headers.
@@ -143,7 +143,7 @@ object WeChatBillLinkDownloader {
     private const val ALLOWED_SCHEME = "https"
     private const val ALLOWED_HOST = "tenpay.wechatpay.cn"
     private const val ALLOWED_PATH = "/userroll/userbilldownload/downloadfile"
-    private const val ALLOWED_QUERY_KEY = "encrypted"
+    private val ALLOWED_QUERY_KEY_REGEX = Regex("^encrypted[A-Za-z0-9_]{0,22}$")
     private const val MAX_TOKEN_LENGTH = 512
 
     const val MAX_DOWNLOAD_BYTES: Long = 16L * 1024L * 1024L
@@ -223,7 +223,9 @@ object WeChatBillLinkDownloader {
         val eqIdx = rawQuery.indexOf('=')
         if (eqIdx <= 0) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_QUERY_KEY)
         val key = rawQuery.substring(0, eqIdx)
-        if (key != ALLOWED_QUERY_KEY) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_QUERY_KEY)
+        if (!ALLOWED_QUERY_KEY_REGEX.matches(key)) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_QUERY_KEY)
+        }
         val rawToken = rawQuery.substring(eqIdx + 1)
         if (rawToken.isEmpty() || rawToken.length > MAX_TOKEN_LENGTH) {
             return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_TOKEN_LENGTH)
@@ -232,7 +234,7 @@ object WeChatBillLinkDownloader {
             return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_TOKEN_CHAR)
         }
 
-        val canonical = "$ALLOWED_SCHEME://$ALLOWED_HOST$ALLOWED_PATH?$ALLOWED_QUERY_KEY=$rawToken"
+        val canonical = "$ALLOWED_SCHEME://$ALLOWED_HOST$ALLOWED_PATH?$key=$rawToken"
         return WeChatLinkParseResult.Valid(ValidatedWeChatBillLink(canonical))
     }
 

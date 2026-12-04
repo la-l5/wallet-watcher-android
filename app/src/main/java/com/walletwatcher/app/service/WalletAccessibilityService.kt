@@ -43,7 +43,21 @@ internal data class TrailingScanToken(
     val expectedSessionId: Long,
     val eventSeq: Long = 0L,
     val expectedBindGen: Long = 0L,
-    val allowMismatchRebind: Boolean = true
+    val allowMismatchRebind: Boolean = true,
+    val sourceEventKind: String = "UNKNOWN"
+)
+
+internal data class RebindDiagContext(
+    val eventKind: String,
+    val winIdState: String,
+    val evidenceState: String
+)
+
+internal data class RebindScheduleDecision(
+    val slot: MismatchRebindSlot?,
+    val stage: String,
+    val reasonCode: String,
+    val diagContext: RebindDiagContext
 )
 
 internal data class MismatchRebindSlot(
@@ -222,7 +236,12 @@ class WalletAccessibilityService : AccessibilityService() {
             expectedWindowId = eventWinId,
             expectedSessionId = sessionAtEvent,
             eventSeq = seq,
-            expectedBindGen = bindGenAtEvent
+            expectedBindGen = bindGenAtEvent,
+            sourceEventKind = if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                "WINDOW_STATE"
+            } else {
+                "WINDOW_CONTENT"
+            }
         )
         val monoNow = SystemClock.elapsedRealtime()
         val elapsedSinceScan = monoNow - lastScanMonotonicMs
@@ -384,13 +403,78 @@ class WalletAccessibilityService : AccessibilityService() {
     private val rebindRejectDiagLock = Any()
     private val lastRebindRejectDiagMsByKey = LinkedHashMap<String, Long>()
 
+    /**
+     * Zero-node-traversal, closed-set diagnostic classifier for WeChat rebind rejections.
+     * Never reads accessibility nodes, raw window IDs, class names, or window titles.
+     * - Never uses [activeWindowSignature] to infer whether an active root exists.
+     * - Checks active bind generation and current session BEFORE inspecting cached evidence so
+     *   stale tokens never report TRUSTED.
+     */
+    internal fun inspectRebindDiagContext(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int
+    ): RebindDiagContext {
+        val eventKind = normalizeEventKind(staleToken.sourceEventKind)
+        val winIdState = classifyWinIdState(staleToken, observedActiveWindowId)
+        val evidenceState = synchronized(scheduleLock) {
+            if (!isBindGenerationActive(staleToken.expectedBindGen) ||
+                currentSessionId() != staleToken.expectedSessionId
+            ) {
+                return@synchronized "STALE_SESSION"
+            }
+            if (observedActiveWindowId == -1) {
+                return@synchronized "NONE"
+            }
+            val (_, _, rejectReason) = resolveTrustedRebindEvidenceLocked(
+                pkg = staleToken.pkg,
+                targetWindowId = observedActiveWindowId,
+                expectedSessionId = staleToken.expectedSessionId
+            )
+            evidenceStateFromReason(rejectReason)
+        }
+        return RebindDiagContext(
+            eventKind = eventKind,
+            winIdState = winIdState,
+            evidenceState = evidenceState
+        )
+    }
+
+    private fun normalizeEventKind(raw: String): String = when (raw) {
+        "WINDOW_STATE", "WINDOW_CONTENT", "REBIND" -> raw
+        else -> "UNKNOWN"
+    }
+
+    private fun classifyWinIdState(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int
+    ): String = when {
+        !staleToken.allowMismatchRebind -> "REBIND_DISALLOWED"
+        observedActiveWindowId == -1 || staleToken.expectedWindowId == -1 -> "UNKNOWN_ID"
+        observedActiveWindowId == staleToken.expectedWindowId -> "SAME_ID"
+        else -> "MISMATCH"
+    }
+
+    private fun evidenceStateFromReason(reasonCode: String): String = when (reasonCode) {
+        "STALE_SESSION" -> "STALE_SESSION"
+        "BLOCKED_UI" -> "BLOCKED_UI"
+        "UNTRUSTED_CLASS" -> "OTHER_UI"
+        "NO_CLASS_EVIDENCE" -> "NONE"
+        "NONE" -> "TRUSTED"
+        else -> "NONE"
+    }
+
     private fun recordRebindDiagnosticRateLimited(
         stage: String,
         reasonCode: String,
         nowMonoMs: Long,
-        pkgBucket: String = "WECHAT"
+        pkgBucket: String = "WECHAT",
+        diagContext: RebindDiagContext? = null
     ) {
-        val key = "$pkgBucket:$stage:$reasonCode"
+        val key = if (diagContext != null) {
+            "$pkgBucket:$stage:$reasonCode:${diagContext.eventKind}:${diagContext.winIdState}:${diagContext.evidenceState}"
+        } else {
+            "$pkgBucket:$stage:$reasonCode"
+        }
         val shouldRecord = synchronized(rebindRejectDiagLock) {
             val prev = lastRebindRejectDiagMsByKey[key]
             if (prev != null && nowMonoMs - prev < PER_KEY_DIAG_LOG_INTERVAL_MS) {
@@ -410,6 +494,11 @@ class WalletAccessibilityService : AccessibilityService() {
             put("windowBucket", if (reasonCode == "BLOCKED_UI" || stage == "blocked_window_class") "BlockedUI" else "None")
             if (reasonCode != "NONE") {
                 put("errorCode", reasonCode)
+            }
+            if (diagContext != null) {
+                put("eventKind", diagContext.eventKind)
+                put("winIdState", diagContext.winIdState)
+                put("evidenceState", diagContext.evidenceState)
             }
         }
         appOrNull?.diagnosticLogs?.record(
@@ -440,17 +529,39 @@ class WalletAccessibilityService : AccessibilityService() {
         observedActiveWindowId: Int,
         nowMonoMs: Long
     ): Triple<MismatchRebindSlot?, String, String> {
-        if (!staleToken.allowMismatchRebind) return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
-        if (staleToken.pkg != ScreenBillParser.PKG_WECHAT) return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
-        if (observedActiveWindowId == -1 || observedActiveWindowId == staleToken.expectedWindowId) {
-            return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
+        val decision = tryScheduleWeChatMismatchRebindDetailed(staleToken, observedActiveWindowId, nowMonoMs)
+        return Triple(decision.slot, decision.stage, decision.reasonCode)
+    }
+
+    internal fun tryScheduleWeChatMismatchRebindDetailed(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int,
+        nowMonoMs: Long
+    ): RebindScheduleDecision {
+        val eventKind = normalizeEventKind(staleToken.sourceEventKind)
+        val winIdState = classifyWinIdState(staleToken, observedActiveWindowId)
+        if (!staleToken.allowMismatchRebind ||
+            staleToken.pkg != ScreenBillParser.PKG_WECHAT ||
+            observedActiveWindowId == -1 ||
+            observedActiveWindowId == staleToken.expectedWindowId
+        ) {
+            return RebindScheduleDecision(
+                slot = null,
+                stage = "rebind_rejected",
+                reasonCode = "NO_CLASS_EVIDENCE",
+                diagContext = RebindDiagContext(eventKind, winIdState, "NONE")
+            )
         }
         return synchronized(scheduleLock) {
-            if (!isBindGenerationActive(staleToken.expectedBindGen)) {
-                return@synchronized Triple(null, "rebind_rejected", "STALE_SESSION")
-            }
-            if (currentSessionId() != staleToken.expectedSessionId) {
-                return@synchronized Triple(null, "rebind_rejected", "STALE_SESSION")
+            if (!isBindGenerationActive(staleToken.expectedBindGen) ||
+                currentSessionId() != staleToken.expectedSessionId
+            ) {
+                return@synchronized RebindScheduleDecision(
+                    slot = null,
+                    stage = "rebind_rejected",
+                    reasonCode = "STALE_SESSION",
+                    diagContext = RebindDiagContext(eventKind, winIdState, "STALE_SESSION")
+                )
             }
             val (trustedCls, rejectStage, rejectReason) = resolveTrustedRebindEvidenceLocked(
                 pkg = staleToken.pkg,
@@ -465,7 +576,12 @@ class WalletAccessibilityService : AccessibilityService() {
                     deferredReadyRebindSlot = null
                     deferredReadyExpiresMonoMs = 0L
                 }
-                return@synchronized Triple(null, rejectStage, rejectReason)
+                return@synchronized RebindScheduleDecision(
+                    slot = null,
+                    stage = rejectStage,
+                    reasonCode = rejectReason,
+                    diagContext = RebindDiagContext(eventKind, winIdState, evidenceStateFromReason(rejectReason))
+                )
             }
             val existing = pendingRebindSlot
             if (existing != null &&
@@ -475,7 +591,12 @@ class WalletAccessibilityService : AccessibilityService() {
                 existing.expectedBindGen == staleToken.expectedBindGen
             ) {
                 // Coalesce without postponing the original fixed deadline
-                return@synchronized Triple(null, "rebind_pending", "NONE")
+                return@synchronized RebindScheduleDecision(
+                    slot = null,
+                    stage = "rebind_pending",
+                    reasonCode = "NONE",
+                    diagContext = RebindDiagContext(eventKind, winIdState, "TRUSTED")
+                )
             }
             val superseded = existing != null
             pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -488,7 +609,12 @@ class WalletAccessibilityService : AccessibilityService() {
                 deadlineMonoMs = nowMonoMs + MISMATCH_REBIND_DELAY_MS
             )
             pendingRebindSlot = newSlot
-            Triple(newSlot, if (superseded) "rebind_superseded" else "rebind_pending", "NONE")
+            RebindScheduleDecision(
+                slot = newSlot,
+                stage = if (superseded) "rebind_superseded" else "rebind_pending",
+                reasonCode = "NONE",
+                diagContext = RebindDiagContext(eventKind, winIdState, "TRUSTED")
+            )
         }
     }
 
@@ -580,12 +706,15 @@ class WalletAccessibilityService : AccessibilityService() {
         observedActiveWindowId: Int
     ) {
         val nowMono = SystemClock.elapsedRealtime()
-        val (slot, stage, reasonCode) = tryScheduleWeChatMismatchRebindWithReason(staleToken, observedActiveWindowId, nowMono)
+        val decision = tryScheduleWeChatMismatchRebindDetailed(staleToken, observedActiveWindowId, nowMono)
+        val slot = decision.slot
+        val stage = decision.stage
+        val reasonCode = decision.reasonCode
         if (slot == null) {
             if (stage == "rebind_pending") {
                 recordRebindDiagnosticRateLimited(stage, "NONE", nowMono)
             } else if (stage == "rebind_rejected" || stage == "blocked_window_class") {
-                recordRebindDiagnosticRateLimited(stage, reasonCode, nowMono)
+                recordRebindDiagnosticRateLimited(stage, reasonCode, nowMono, diagContext = decision.diagContext)
             }
             return
         }
@@ -710,7 +839,8 @@ class WalletAccessibilityService : AccessibilityService() {
             expectedSessionId = slot.expectedSessionId,
             eventSeq = seq,
             expectedBindGen = slot.expectedBindGen,
-            allowMismatchRebind = false
+            allowMismatchRebind = false,
+            sourceEventKind = "REBIND"
         )
         return evaluateBoundRoot(
             token = rebindToken,

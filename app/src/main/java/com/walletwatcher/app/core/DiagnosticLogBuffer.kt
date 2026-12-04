@@ -320,6 +320,11 @@ class DiagnosticLogBuffer(
         )
         private val ALLOWED_SCHEMES = setOf("CONTENT", "FILE", "HTTP", "EMPTY", "OTHER")
         private val ALLOWED_PKG_BUCKETS = setOf("WECHAT", "ALIPAY", "BANK", "SMS", "CONSUMER", "OTHER")
+        private val ALLOWED_EVENT_KINDS = setOf("WINDOW_STATE", "WINDOW_CONTENT", "REBIND", "UNKNOWN")
+        private val ALLOWED_WIN_ID_STATES = setOf("UNKNOWN_ID", "SAME_ID", "MISMATCH", "REBIND_DISALLOWED")
+        private val ALLOWED_EVIDENCE_STATES = setOf(
+            "NO_ACTIVE_WINDOW", "NONE", "TRUSTED", "OTHER_UI", "BLOCKED_UI", "STALE_SESSION"
+        )
 
         private val BOUNDED_INT_KEYS = setOf(
             "uriCount", "truncated", "rejected", "mergedCount", "elapsedMs",
@@ -471,6 +476,9 @@ class DiagnosticLogBuffer(
                 "stage" -> raw.lowercase(Locale.US).takeIf { it in ALLOWED_SCAN_STAGES } ?: "other"
                 "scheme" -> projectScheme(raw)
                 "pkgBucket" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_PKG_BUCKETS } ?: "OTHER"
+                "eventKind" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_EVENT_KINDS } ?: "UNKNOWN"
+                "winIdState" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_WIN_ID_STATES } ?: "UNKNOWN_ID"
+                "evidenceState" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_EVIDENCE_STATES } ?: "NONE"
                 else -> null
             }
         }
