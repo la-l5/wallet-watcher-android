@@ -42,12 +42,20 @@ class LedgerEngine(
         NO_MATCH
     }
 
+    private data class SmsExactDedupKey(
+        val appPackage: String,
+        val notificationId: String,
+        val normTitle: String,
+        val normContent: String
+    )
+
     // Strict lock hierarchy: replayLock -> finalizeLock -> bufferLock
     private val replayLock = Any()
     private val finalizeLock = Any()
     private val bufferLock = Any()
     private val buffers = LinkedHashMap<String, BufferedGroup>()
     private val delivered = LinkedHashMap<Pair<String, String>, Pair<Long, Pair<String, String>>>()
+    private val smsExactDedupCache = LinkedHashMap<SmsExactDedupKey, Long>()
     private val deferredDuringRestore = mutableListOf<DeferredEvent>()
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -113,6 +121,7 @@ class LedgerEngine(
                     synchronized(bufferLock) {
                         buffers.clear()
                         delivered.clear()
+                        smsExactDedupCache.clear()
                     }
                     profile = store.loadProfile()
                     aiConfig = effectiveAiConfig(store.loadAiConfig())
@@ -439,14 +448,61 @@ class LedgerEngine(
             merchant in setOf("微信收款", "支付宝收款")
     }
 
+    private fun normalizeSmsRepushText(raw: String): String {
+        return raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+    }
+
+    /**
+     * Fixed-window (60s from first acceptance, non-renewing, bounded <= 256) exact SMS repost guard.
+     * - Executes atomically under [bufferLock].
+     * - Strictly limited to same package + same system notificationId + exact normalized title/content
+     *   (never swallows a different notificationId or modified content/balance/time).
+     * - Never logs raw SMS text or fingerprints.
+     */
+    private fun isDuplicateSmsRepostLocked(raw: RawNotification, nowMs: Long): Boolean {
+        if (raw.sourceType != "sms" || raw.isGroupSummary || raw.notificationId.isBlank()) return false
+        val dedupKey = SmsExactDedupKey(
+            appPackage = raw.appPackage,
+            notificationId = raw.notificationId,
+            normTitle = normalizeSmsRepushText(raw.title),
+            normContent = normalizeSmsRepushText(raw.content)
+        )
+        val firstAcceptedMs = smsExactDedupCache[dedupKey]
+        if (firstAcceptedMs != null) {
+            val elapsed = nowMs - firstAcceptedMs
+            if (elapsed in 0L..SMS_EXACT_DEDUP_WINDOW_MS) {
+                return true
+            }
+            smsExactDedupCache.remove(dedupKey)
+        }
+        smsExactDedupCache[dedupKey] = nowMs
+        if (smsExactDedupCache.size > MAX_SMS_EXACT_DEDUP_ENTRIES) {
+            val expiredIt = smsExactDedupCache.entries.iterator()
+            while (expiredIt.hasNext() && smsExactDedupCache.size > MAX_SMS_EXACT_DEDUP_ENTRIES) {
+                val entry = expiredIt.next()
+                val age = nowMs - entry.value
+                if (age < 0L || age > SMS_EXACT_DEDUP_WINDOW_MS) {
+                    expiredIt.remove()
+                }
+            }
+            while (smsExactDedupCache.size > MAX_SMS_EXACT_DEDUP_ENTRIES) {
+                val oldest = smsExactDedupCache.keys.firstOrNull() ?: break
+                smsExactDedupCache.remove(oldest)
+            }
+        }
+        return false
+    }
+
     private fun enqueueIntoBufferLocked(raw: RawNotification, clue: ParsedClue) {
         val key = raw.appPackage to raw.notificationId
         val event = raw.timestampMs to (raw.title to raw.content)
         if (delivered[key] == event) return
+        val nowMs = nowProvider()
+        if (isDuplicateSmsRepostLocked(raw, nowMs)) return
         if (tryMergeIntoExistingBufferLocked(raw, clue)) return
 
         val gid = UUID.randomUUID().toString()
-        val baseExpiry = max(raw.timestampMs, nowProvider())
+        val baseExpiry = max(raw.timestampMs, nowMs)
         val group = BufferedGroup(
             groupId = gid,
             createdAtMs = raw.timestampMs,
@@ -458,7 +514,7 @@ class LedgerEngine(
             clues = mutableListOf(clue)
         )
         buffers[gid] = group
-        store.enqueueOffline(OfflineQueueItem(group.groupId, nowProvider(), buildMergedPayload(group)))
+        store.enqueueOffline(OfflineQueueItem(group.groupId, nowMs, buildMergedPayload(group)))
         delivered[key] = event
         if (delivered.size > 256) delivered.remove(delivered.keys.first())
     }
@@ -781,6 +837,7 @@ class LedgerEngine(
         synchronized(bufferLock) {
             buffers.clear()
             delivered.clear()
+            smsExactDedupCache.clear()
             store.clearLedgerAndLogs()
         }
         notifyChanged()
@@ -1358,7 +1415,8 @@ class LedgerEngine(
             val now = nowProvider()
             val targetGeneric = isAcquirerOrBankGenericMerchant(targetTx.merchant)
             val billConcrete = !isAcquirerOrBankGenericMerchant(billTx.merchant)
-            val shouldUpgradeMerchant = targetGeneric && billConcrete
+            val shouldUpgradeMerchant = (targetGeneric && billConcrete) ||
+                (isGenericMerchantName(targetTx.merchant) && !isGenericMerchantName(billTx.merchant))
             val finalMerchant = if (shouldUpgradeMerchant) billTx.merchant else targetTx.merchant
 
             val finalSummary = if ((targetTx.itemSummary.startsWith("未知商户") || targetTx.itemSummary == "${targetTx.merchant} 交易") &&
@@ -2841,7 +2899,7 @@ class LedgerEngine(
         val text = "${notif.title} ${notif.content}"
         val extraction = AmountCandidateExtractor.extract(text)
         val primaryCand = extraction.primaryCandidate
-        val cardTail = CARD_TAIL_REGEX.find(text)?.groupValues?.getOrNull(1)
+        val cardTail = extractCardTail(notif, text)
         val isZeroAuth = isZeroAuthText(text)
 
         val nonPendingClauses = AmountCandidateExtractor.splitClauses(text)
@@ -3105,7 +3163,7 @@ class LedgerEngine(
         val m = merchant.trim().trimStart('-', '+')
         if (isGenericMerchantName(m)) return true
         val acquirerHints = listOf(
-            "网络科技", "支付科技", "支付服务", "清算", "银联商务", "拉卡拉", "收钱吧",
+            "网络科技", "支付科技", "支付服务", "清算", "收单", "银联商务", "拉卡拉", "收钱吧",
             "通联", "财付通", "好付", "快捷支付", "网上银行", "银行卡", "支出", "消费"
         )
         return acquirerHints.any { m.contains(it) }
@@ -3224,6 +3282,8 @@ class LedgerEngine(
     companion object {
         private const val BILL_RECONCILE_WINDOW_MS = 180_000L
         private const val CROSS_CHANNEL_DEDUP_WINDOW_MS = 120_000L
+        private const val SMS_EXACT_DEDUP_WINDOW_MS = 60_000L
+        private const val MAX_SMS_EXACT_DEDUP_ENTRIES = 256
 
         // Consumer/e-commerce/food/ride platforms are strictly separated from financial settlement channels
         // (WeChat, Alipay, UnionPay, DCEP, Banks, SMS): they must never generate cash INCOME from promo pushes.
@@ -3253,6 +3313,17 @@ class LedgerEngine(
 
         private val DIGIT_REGEX = Regex("""\d""")
         private val CARD_TAIL_REGEX = Regex("""(?:(?:尾号|卡号)为?|\*{2,4})\s*(?:\d{8,15})?(\d{4})(?!\d)""")
+        private val BANK_ACCOUNT_TAIL_REGEX = Regex("""(?:您|贵)?(?:储蓄|借记|信用|活期)?账户\s*(\d{4})(?!\d)""")
+        private val BANK_SMS_HEADER_REGEX = Regex("""【[^】]{0,12}银行】""")
+
+        private fun extractCardTail(notif: RawNotification, text: String): String? {
+            CARD_TAIL_REGEX.find(text)?.groupValues?.getOrNull(1)?.let { return it }
+            val hasExplicitBankContext = notif.appName.contains("银行") ||
+                notif.title.contains("银行") ||
+                BANK_SMS_HEADER_REGEX.containsMatchIn(text)
+            if (!hasExplicitBankContext) return null
+            return BANK_ACCOUNT_TAIL_REGEX.find(text)?.groupValues?.getOrNull(1)
+        }
         private val TRANSFER_SEMANTIC_WORDS = listOf("转入", "转出", "转账", "汇款", "跨行")
         private val BARE_WECHAT_PAY_BRAND_REGEX = Regex("""微信支付(?!凭证|成功)""")
         private val PAID_AMOUNT_ACTION_REGEX = Regex("""支付\s*(?:[¥￥$€£]|RMB|CNY|USD|EUR|GBP|HKD|JPY|人民币|\d)""", RegexOption.IGNORE_CASE)

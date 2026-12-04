@@ -154,7 +154,8 @@ class Beta10RegressionTest {
         )
 
         val bundle = buf.formatDiagnosticBundle(env, txSamples, audits)
-        assertTrue(bundle.contains("[A11Y] SCAN pkgBucket=WECHAT stage=window_id_mismatch windowBucket=None (x12)"))
+        assertTrue(bundle.contains("a11yNoiseCounts:"))
+        assertTrue(bundle.contains("WECHAT/window_id_mismatch/None=12"))
         assertTrue(bundle.contains("[INTENT] WECHAT_LINK_DETECTED"))
         assertTrue(bundle.contains("stageCounts: SCREEN_DIAG=15"))
         assertTrue(bundle.contains("[SCREEN_DIAG] screen_scan_diagnostic (x15)"))

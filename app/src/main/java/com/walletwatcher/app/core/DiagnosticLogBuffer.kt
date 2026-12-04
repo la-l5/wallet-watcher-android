@@ -40,6 +40,9 @@ class DiagnosticLogBuffer(
 ) {
     private val lock = Any()
     private val ring = ArrayDeque<DiagnosticEvent>(capacity.coerceAtLeast(16))
+    private val recentNoisyA11yRing = ArrayDeque<DiagnosticEvent>(MAX_RECENT_NOISY_A11Y)
+    private val noisyA11yCounts = LinkedHashMap<String, Int>()
+    private var totalNoisyA11yCount: Int = 0
 
     fun record(
         category: String,
@@ -59,20 +62,47 @@ class DiagnosticLogBuffer(
             action = safeAct,
             fields = safeFields
         )
+        val isNoisyA11y = safeCat == "A11Y" &&
+            safeAct == "SCAN" &&
+            safeFields["stage"] in NOISY_A11Y_STAGES
         synchronized(lock) {
-            while (ring.size >= capacity) {
-                ring.removeFirst()
+            if (isNoisyA11y) {
+                val pkg = safeFields["pkgBucket"] ?: "OTHER"
+                val stage = safeFields["stage"] ?: "other"
+                val bucket = safeFields["windowBucket"] ?: "None"
+                val rawKey = "$pkg/$stage/$bucket"
+                val overflowKey = "OTHER/other/OtherUI"
+                val reservedSlots = if (overflowKey in noisyA11yCounts) MAX_NOISY_A11Y_BUCKETS else MAX_NOISY_A11Y_BUCKETS - 1
+                val key = if (rawKey in noisyA11yCounts || rawKey == overflowKey || noisyA11yCounts.size < reservedSlots) {
+                    rawKey
+                } else {
+                    overflowKey
+                }
+                val prev = noisyA11yCounts[key] ?: 0
+                noisyA11yCounts[key] = (prev + 1).coerceAtMost(MAX_NOISY_A11Y_BUCKET_COUNT)
+                totalNoisyA11yCount = (totalNoisyA11yCount + 1).coerceAtMost(MAX_NOISY_A11Y_TOTAL_COUNT)
+                while (recentNoisyA11yRing.size >= MAX_RECENT_NOISY_A11Y) {
+                    recentNoisyA11yRing.removeFirst()
+                }
+                recentNoisyA11yRing.addLast(ev)
+            } else {
+                while (ring.size >= capacity) {
+                    ring.removeFirst()
+                }
+                ring.addLast(ev)
             }
-            ring.addLast(ev)
         }
     }
 
     fun snapshotEvents(): List<DiagnosticEvent> = synchronized(lock) {
-        ring.toList()
+        (ring.toList() + recentNoisyA11yRing.toList()).sortedBy { it.timestampMs }
     }
 
     fun clear() = synchronized(lock) {
         ring.clear()
+        recentNoisyA11yRing.clear()
+        noisyA11yCounts.clear()
+        totalNoisyA11yCount = 0
     }
 
     fun formatDiagnosticBundle(
@@ -81,7 +111,18 @@ class DiagnosticLogBuffer(
         auditLogs: List<AuditLogEntry>
     ): String {
         val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
-        val events = snapshotEvents()
+        val criticalEvents: List<DiagnosticEvent>
+        val recentNoisyEvents: List<DiagnosticEvent>
+        val noiseCountSnapshot: List<Pair<String, Int>>
+        val totalNoisySnapshot: Int
+        synchronized(lock) {
+            criticalEvents = ring.toList()
+            recentNoisyEvents = recentNoisyA11yRing.toList()
+            noiseCountSnapshot = noisyA11yCounts.entries
+                .sortedByDescending { it.value }
+                .map { it.key to it.value }
+            totalNoisySnapshot = totalNoisyA11yCount
+        }
         val safeVersion = env.versionName.filter { it.isLetterOrDigit() || it == '.' || it == '-' }.take(24).ifBlank { "unknown" }
         val safeMfr = env.manufacturer.filter { it.isLetterOrDigit() || it == ' ' || it == '-' || it == '_' }.trim().take(20).ifBlank { "unknown" }
         val safeModel = env.model.filter { it.isLetterOrDigit() || it == ' ' || it == '-' || it == '_' }.trim().take(24).ifBlank { "unknown" }
@@ -108,19 +149,13 @@ class DiagnosticLogBuffer(
             aggregatedTxLines[line] = (aggregatedTxLines[line] ?: 0) + 1
         }
 
-        data class FoldedEvent(val lastTsMs: Long, val key: String, val count: Int)
-        val foldedEvents = ArrayList<FoldedEvent>()
-        for (ev in events) {
-            val kv = if (ev.fields.isEmpty()) "" else " " + ev.fields.entries.joinToString(" ") { "${it.key}=${it.value}" }
-            val key = "[${ev.category}] ${ev.action}$kv"
-            val prev = foldedEvents.lastOrNull()
-            if (prev != null && prev.key == key) {
-                foldedEvents[foldedEvents.lastIndex] = prev.copy(lastTsMs = ev.timestampMs, count = prev.count + 1)
-            } else {
-                foldedEvents.add(FoldedEvent(ev.timestampMs, key, 1))
-            }
+        // Preserve every non-A11Y critical event verbatim (never folded or evicted by A11Y diagnostics);
+        // cap only critical A11Y entries (e.g. rebind_rejected/password_field) to the most recent 20.
+        val criticalA11yIndices = criticalEvents.indices.filter { criticalEvents[it].category == "A11Y" }
+        val keptA11yIndices = criticalA11yIndices.takeLast(MAX_EXPORTED_CRITICAL_A11Y).toHashSet()
+        val visibleEvents = criticalEvents.filterIndexed { idx, ev ->
+            ev.category != "A11Y" || idx in keptA11yIndices
         }
-        val visibleEvents = foldedEvents.takeLast(30)
 
         data class FoldedAudit(val firstTsMs: Long, val code: String, val count: Int)
         val foldedAudits = ArrayList<FoldedAudit>()
@@ -144,14 +179,23 @@ class DiagnosticLogBuffer(
             appendLine("listener=${env.listenerConnected} a11y=${env.accessibilityConnected} ignoreBatteryOpt=${env.ignoringBatteryOpt} aiMode=$safeAiMode")
             appendLine("ledger: active=${env.totalActiveTx.coerceAtLeast(0)} needsReview=${env.needsReviewTx.coerceAtLeast(0)} ignored=${env.ignoredTx.coerceAtLeast(0)} lastExit=$safeExitCode")
             appendLine()
-            appendLine("[2. 结构化事件环形缓冲 (${events.size}/$capacity，已折叠重复)]")
-            if (visibleEvents.isEmpty()) {
+            appendLine("[2. 结构化事件 (${criticalEvents.size}/$capacity 关键 + $totalNoisySnapshot 条高频屏幕噪音)]")
+            if (noiseCountSnapshot.isNotEmpty()) {
+                val noiseSummary = noiseCountSnapshot.joinToString(" ") { "${it.first}=${it.second}" }
+                appendLine("a11yNoiseCounts: $noiseSummary")
+                for (ev in recentNoisyEvents) {
+                    val ts = fmt.format(Date(ev.lastTsMsOrSelf()))
+                    val kv = if (ev.fields.isEmpty()) "" else " " + ev.fields.entries.joinToString(" ") { "${it.key}=${it.value}" }
+                    appendLine("$ts [${ev.category}] ${ev.action}$kv")
+                }
+            }
+            if (visibleEvents.isEmpty() && noiseCountSnapshot.isEmpty()) {
                 appendLine("(暂无结构化事件)")
             } else {
                 for (ev in visibleEvents) {
-                    val ts = fmt.format(Date(ev.lastTsMs))
-                    val suffix = if (ev.count > 1) " (x${ev.count})" else ""
-                    appendLine("$ts ${ev.key}$suffix")
+                    val ts = fmt.format(Date(ev.timestampMs))
+                    val kv = if (ev.fields.isEmpty()) "" else " " + ev.fields.entries.joinToString(" ") { "${it.key}=${it.value}" }
+                    appendLine("$ts [${ev.category}] ${ev.action}$kv")
                 }
             }
             appendLine()
@@ -182,8 +226,18 @@ class DiagnosticLogBuffer(
         }.trimEnd()
     }
 
+    private fun DiagnosticEvent.lastTsMsOrSelf(): Long = timestampMs
+
     companion object {
         const val MAX_MERGED_COUNT_BOUND = 99
+        const val MAX_RECENT_NOISY_A11Y = 5
+        const val MAX_EXPORTED_CRITICAL_A11Y = 20
+        const val MAX_NOISY_A11Y_BUCKETS = 64
+        const val MAX_NOISY_A11Y_BUCKET_COUNT = 9999
+        const val MAX_NOISY_A11Y_TOTAL_COUNT = 999_999
+        private val NOISY_A11Y_STAGES = setOf(
+            "empty_texts", "window_id_mismatch", "no_anchor", "null_root"
+        )
         private val ALLOWED_CURRENCIES = setOf(
             "CNY", "USD", "HKD", "EUR", "JPY", "GBP", "MOP", "TWD", "SGD", "AUD", "CAD", "KRW", "OTHER"
         )
@@ -246,7 +300,11 @@ class DiagnosticLogBuffer(
         private val ALLOWED_ERROR_CODES = setOf(
             "NONE", "TIMEOUT", "SECURITY", "OOM", "UNSUPPORTED", "CANCELLED", "IO_ERROR",
             "INVALID_URL", "REDIRECT_BLOCKED", "HTTP_ERROR", "HTML_OR_JSON_REJECTED",
-            "ENCRYPTED_ARCHIVE", "SIZE_EXCEEDED", "NETWORK_ERROR", "PARSE_FAILED", "BUSY"
+            "ENCRYPTED_ARCHIVE", "SIZE_EXCEEDED", "NETWORK_ERROR", "PARSE_FAILED", "BUSY",
+            "URL_EMPTY", "URL_TOO_LONG", "URL_WHITESPACE", "URL_MALFORMED", "URL_BAD_SCHEME",
+            "URL_USERINFO", "URL_EXPLICIT_PORT", "URL_BAD_HOST", "URL_FRAGMENT", "URL_BAD_PATH",
+            "URL_NO_QUERY", "URL_MULTI_PARAM", "URL_BAD_QUERY_KEY", "URL_TOKEN_LEN", "URL_TOKEN_CHAR",
+            "NO_CLASS_EVIDENCE", "UNTRUSTED_CLASS", "BLOCKED_UI", "STALE_SESSION"
         )
         private val ALLOWED_WINDOW_BUCKETS = setOf(
             "None", "BlockedUI", "WalletOrderUI", "RemittanceUI", "LuckyMoneyUI",

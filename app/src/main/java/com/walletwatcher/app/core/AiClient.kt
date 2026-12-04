@@ -73,9 +73,9 @@ object AiClient {
     private const val BRANCH_PAREN_OPT = """(?:(?:\((?![^)\n]*$NON_BRANCH_PAREN_GUARD)[^\s，。,;；()（）¥￥\n]{1,18}\))|(?:（(?![^）\n]*$NON_BRANCH_PAREN_GUARD)[^\s，。,;；()（）¥￥\n]{1,18}）))?"""
 
     private val merchantPatterns = listOf(
-        Regex("""(?:商户|收款方|交易对方|对方|收款商户)[：:\s]*([^\s，。,;；()（）¥￥0-9]{2,20}$BRANCH_PAREN_OPT)"""),
+        Regex("""(?:(?<!外部)商户|收款方|交易对方|对方|收款商户)[：:\s]*([^\s，。,;；()（）¥￥0-9]{2,24}$BRANCH_PAREN_OPT)"""),
         Regex("""付款给([^\s，。,;；()（）¥￥0-9]{2,16}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|消费|第三方存管|转出|转入|扣款|充值|垫付|$)"""),
-        Regex("""向(?!(?:你|您)(?:付款|转账|支付|实付|消费|转出|转入|扣款|发来|推荐|分享|发送))([^\s，。,;；()（）¥￥0-9]{2,16}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|实付|消费|第三方存管|转出|转入|扣款|话费充值|充值|AA|垫付)"""),
+        Regex("""向(?!(?:你|您)(?:付款|转账|支付|实付|消费|支出|转出|转入|扣款|发来|推荐|分享|发送))([^\s，。,;；()（）¥￥0-9]{2,28}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|实付|消费|支出|第三方存管|转出|转入|扣款|话费充值|充值|AA|垫付)"""),
         Regex("""消费[，,\s]*([^\s，。,;；¥￥0-9]{2,16})"""),
         Regex("""来自([^\s，。,;；]{2,16})的"""),
         Regex("""([^\s，。,;；]{2,14}?)(?:自动扣款|免密扣款|先用后付|扣款)""")
@@ -83,8 +83,8 @@ object AiClient {
 
     private val receivedMoneyCueRegex = Regex("""(?:已)?收到\s*(?:转账|收款|付款|退款|红包|一笔|来自|[\d¥￥])""")
 
-    private val acquirerPrefixRegex = Regex("""^(?:财付通|微信支付|支付宝|网联|银联商务|银联|快捷支付|特约商户)[-—_:：\s]+""")
-    private val trailingVerbRegex = Regex("""(?:付款|转账|支付|消费|转出|转入|扣款|第三方存管.*)$""")
+    private val acquirerPrefixRegex = Regex("""^(?:支付宝外部商户|财付通|微信支付|支付宝|网联|银联商务|银联|快捷支付|特约商户)[-—_:：\s]+""")
+    private val trailingVerbRegex = Regex("""(?:付款|转账|支付|消费|支出|转出|转入|扣款|第三方存管.*)$""")
     private val itemRegex = Regex("""(?:商品|备注|事由|说明|内容|购买)[：:\s]*([^，。\n；;]{2,28})""")
 
     fun parse(

@@ -35,6 +35,29 @@ class ValidatedWeChatBillLink internal constructor(
     override fun hashCode(): Int = canonicalUrl.hashCode()
 }
 
+enum class WeChatLinkRejectReason(val diagCode: String) {
+    EMPTY("URL_EMPTY"),
+    TOO_LONG("URL_TOO_LONG"),
+    HAS_WHITESPACE_OR_CTRL("URL_WHITESPACE"),
+    MALFORMED_URI("URL_MALFORMED"),
+    BAD_SCHEME("URL_BAD_SCHEME"),
+    HAS_USERINFO("URL_USERINFO"),
+    HAS_PORT("URL_EXPLICIT_PORT"),
+    BAD_HOST("URL_BAD_HOST"),
+    HAS_FRAGMENT("URL_FRAGMENT"),
+    BAD_PATH("URL_BAD_PATH"),
+    NO_QUERY("URL_NO_QUERY"),
+    MULTI_QUERY_PARAM("URL_MULTI_PARAM"),
+    BAD_QUERY_KEY("URL_BAD_QUERY_KEY"),
+    BAD_TOKEN_LENGTH("URL_TOKEN_LEN"),
+    BAD_TOKEN_CHAR("URL_TOKEN_CHAR")
+}
+
+sealed class WeChatLinkParseResult {
+    data class Valid(val link: ValidatedWeChatBillLink) : WeChatLinkParseResult()
+    data class Rejected(val reason: WeChatLinkRejectReason) : WeChatLinkParseResult()
+}
+
 enum class WeChatLinkErrorCode(val diagCode: String, val userMessage: String) {
     INVALID_URL(
         "INVALID_URL",
@@ -133,13 +156,19 @@ object WeChatBillLinkDownloader {
     }
 
     fun parseAndValidateSharedText(rawText: String?): ValidatedWeChatBillLink? {
-        if (rawText.isNullOrBlank()) return null
+        return (parseAndValidateSharedTextResult(rawText) as? WeChatLinkParseResult.Valid)?.link
+    }
+
+    fun parseAndValidateSharedTextResult(rawText: String?): WeChatLinkParseResult {
+        if (rawText.isNullOrBlank()) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.EMPTY)
         val trimmed = rawText.trim()
-        if (trimmed.length > 1024) return null
+        if (trimmed.length > 1024) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.TOO_LONG)
         for (ch in trimmed) {
-            if (ch.code <= 0x20 || ch.code == 0x7F) return null
+            if (ch.code <= 0x20 || ch.code == 0x7F) {
+                return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.HAS_WHITESPACE_OR_CTRL)
+            }
         }
-        return validateBillLink(trimmed)
+        return validateBillLinkResult(trimmed)
     }
 
     fun looksLikeWebUrlText(rawText: String?): Boolean {
@@ -149,37 +178,62 @@ object WeChatBillLinkDownloader {
     }
 
     fun validateBillLink(rawUrl: String?): ValidatedWeChatBillLink? {
-        if (rawUrl.isNullOrBlank()) return null
+        return (validateBillLinkResult(rawUrl) as? WeChatLinkParseResult.Valid)?.link
+    }
+
+    fun validateBillLinkResult(rawUrl: String?): WeChatLinkParseResult {
+        if (rawUrl.isNullOrBlank()) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.EMPTY)
         val s = rawUrl.trim()
-        if (s.length > 1024) return null
+        if (s.length > 1024) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.TOO_LONG)
         for (ch in s) {
-            if (ch.code <= 0x20 || ch.code >= 0x7F || ch == '\\' || ch == '#') return null
+            if (ch == '#') return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.HAS_FRAGMENT)
+            if (ch.code <= 0x20 || ch.code >= 0x7F || ch == '\\') {
+                return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.HAS_WHITESPACE_OR_CTRL)
+            }
         }
         val uri = try {
             URI(s)
         } catch (_: Exception) {
-            return null
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.MALFORMED_URI)
         }
-        if (!ALLOWED_SCHEME.equals(uri.scheme, ignoreCase = true)) return null
-        if (uri.rawUserInfo != null) return null
-        if (uri.port != -1) return null
-        if (uri.rawAuthority != ALLOWED_HOST) return null
-        if (uri.host != ALLOWED_HOST) return null
-        if (uri.rawFragment != null) return null
-        if (uri.rawPath != ALLOWED_PATH) return null
+        if (!ALLOWED_SCHEME.equals(uri.scheme, ignoreCase = true)) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_SCHEME)
+        }
+        if (uri.rawUserInfo != null) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.HAS_USERINFO)
+        }
+        if (uri.port != -1) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.HAS_PORT)
+        }
+        if (uri.rawAuthority != ALLOWED_HOST || uri.host != ALLOWED_HOST) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_HOST)
+        }
+        if (uri.rawFragment != null) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.HAS_FRAGMENT)
+        }
+        if (uri.rawPath != ALLOWED_PATH) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_PATH)
+        }
 
-        val rawQuery = uri.rawQuery ?: return null
-        if (rawQuery.isEmpty() || rawQuery.contains('&') || rawQuery.contains(';')) return null
+        val rawQuery = uri.rawQuery ?: return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.NO_QUERY)
+        if (rawQuery.isEmpty()) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.NO_QUERY)
+        if (rawQuery.contains('&') || rawQuery.contains(';')) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.MULTI_QUERY_PARAM)
+        }
         val eqIdx = rawQuery.indexOf('=')
-        if (eqIdx <= 0) return null
+        if (eqIdx <= 0) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_QUERY_KEY)
         val key = rawQuery.substring(0, eqIdx)
-        if (key != ALLOWED_QUERY_KEY) return null
+        if (key != ALLOWED_QUERY_KEY) return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_QUERY_KEY)
         val rawToken = rawQuery.substring(eqIdx + 1)
-        if (rawToken.isEmpty() || rawToken.length > MAX_TOKEN_LENGTH) return null
-        if (!isValidRawQueryToken(rawToken)) return null
+        if (rawToken.isEmpty() || rawToken.length > MAX_TOKEN_LENGTH) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_TOKEN_LENGTH)
+        }
+        if (!isValidRawQueryToken(rawToken)) {
+            return WeChatLinkParseResult.Rejected(WeChatLinkRejectReason.BAD_TOKEN_CHAR)
+        }
 
         val canonical = "$ALLOWED_SCHEME://$ALLOWED_HOST$ALLOWED_PATH?$ALLOWED_QUERY_KEY=$rawToken"
-        return ValidatedWeChatBillLink(canonical)
+        return WeChatLinkParseResult.Valid(ValidatedWeChatBillLink(canonical))
     }
 
     private fun isValidRawQueryToken(token: String): Boolean {

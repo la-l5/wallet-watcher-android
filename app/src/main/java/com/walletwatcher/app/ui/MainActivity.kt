@@ -76,6 +76,7 @@ import com.walletwatcher.app.core.TxStatus
 import com.walletwatcher.app.core.ValidatedWeChatBillLink
 import com.walletwatcher.app.core.WeChatBillLinkDownloader
 import com.walletwatcher.app.core.WeChatLinkDownloadResult
+import com.walletwatcher.app.core.WeChatLinkParseResult
 import com.walletwatcher.app.core.UpdateCheckResult
 import com.walletwatcher.app.core.UserProfile
 import com.walletwatcher.app.core.VerifiedApkArchive
@@ -1801,27 +1802,32 @@ class MainActivity : AppCompatActivity() {
             incoming?.removeExtra(Intent.EXTRA_TEXT)
             incoming?.removeExtra(Intent.EXTRA_STREAM)
 
-            val validatedWeChatLink = WeChatBillLinkDownloader.parseAndValidateSharedText(sharedText)
-            if (validatedWeChatLink != null) {
+            val parseResult = WeChatBillLinkDownloader.parseAndValidateSharedTextResult(sharedText)
+            if (parseResult is WeChatLinkParseResult.Valid) {
                 app.diagnosticLogs.record(
                     category = "INTENT",
                     action = "WECHAT_LINK_DETECTED",
                     fields = mapOf("intentAction" to rawAction, "mime" to rawMime)
                 )
-                showWeChatBillLinkConfirmDialog(validatedWeChatLink)
+                showWeChatBillLinkConfirmDialog(parseResult.link)
                 return
             }
 
             val isWebUrl = WeChatBillLinkDownloader.looksLikeWebUrlText(sharedText)
+            val rejectReasonCode = (parseResult as? WeChatLinkParseResult.Rejected)?.reason?.diagCode
+            val diagFields = LinkedHashMap<String, Any?>().apply {
+                put("intentAction", rawAction)
+                put("mime", rawMime)
+                put("scheme", if (isWebUrl) "HTTP" else rawScheme)
+                put("stage", if (isWebUrl) "unsupported_uri" else "no_uri")
+                if (isWebUrl && rejectReasonCode != null) {
+                    put("errorCode", rejectReasonCode)
+                }
+            }
             app.diagnosticLogs.record(
                 category = "INTENT",
                 action = "EXTERNAL_INTAKE_IGNORED",
-                fields = mapOf(
-                    "intentAction" to rawAction,
-                    "mime" to rawMime,
-                    "scheme" to if (isWebUrl) "HTTP" else rawScheme,
-                    "stage" to if (isWebUrl) "unsupported_uri" else "no_uri"
-                )
+                fields = diagFields
             )
             Toast.makeText(
                 this,

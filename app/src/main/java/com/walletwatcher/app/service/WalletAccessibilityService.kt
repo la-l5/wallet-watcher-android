@@ -364,21 +364,59 @@ class WalletAccessibilityService : AccessibilityService() {
         pkg: String,
         targetWindowId: Int,
         expectedSessionId: Long
-    ): Pair<String?, String> {
-        if (targetWindowId == -1) return null to "rebind_rejected"
+    ): Triple<String?, String, String> {
+        if (targetWindowId == -1) return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
         val evidence = synchronized(windowLock) { windowClassEvidenceById[targetWindowId] }
-            ?: return null to "rebind_rejected"
+            ?: return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
         val (evPkg, evCls, evSession) = evidence
         if (evPkg != pkg || evSession != expectedSessionId) {
-            return null to "rebind_rejected"
+            return Triple(null, "rebind_rejected", "STALE_SESSION")
         }
         if (ScreenBillParser.isBlockedWindowClass(evCls)) {
-            return null to "blocked_window_class"
+            return Triple(null, "blocked_window_class", "BLOCKED_UI")
         }
         if (!isTrustedWeChatRebindWindowClass(evCls)) {
-            return null to "rebind_rejected"
+            return Triple(null, "rebind_rejected", "UNTRUSTED_CLASS")
         }
-        return evCls to "ok"
+        return Triple(evCls, "ok", "NONE")
+    }
+
+    private val rebindRejectDiagLock = Any()
+    private val lastRebindRejectDiagMsByKey = LinkedHashMap<String, Long>()
+
+    private fun recordRebindDiagnosticRateLimited(
+        stage: String,
+        reasonCode: String,
+        nowMonoMs: Long,
+        pkgBucket: String = "WECHAT"
+    ) {
+        val key = "$pkgBucket:$stage:$reasonCode"
+        val shouldRecord = synchronized(rebindRejectDiagLock) {
+            val prev = lastRebindRejectDiagMsByKey[key]
+            if (prev != null && nowMonoMs - prev < PER_KEY_DIAG_LOG_INTERVAL_MS) {
+                false
+            } else {
+                lastRebindRejectDiagMsByKey[key] = nowMonoMs
+                if (lastRebindRejectDiagMsByKey.size > 16) {
+                    lastRebindRejectDiagMsByKey.remove(lastRebindRejectDiagMsByKey.keys.first())
+                }
+                true
+            }
+        }
+        if (!shouldRecord) return
+        val fields = LinkedHashMap<String, Any?>().apply {
+            put("pkgBucket", pkgBucket)
+            put("stage", stage)
+            put("windowBucket", if (reasonCode == "BLOCKED_UI" || stage == "blocked_window_class") "BlockedUI" else "None")
+            if (reasonCode != "NONE") {
+                put("errorCode", reasonCode)
+            }
+        }
+        appOrNull?.diagnosticLogs?.record(
+            category = "A11Y",
+            action = "SCAN",
+            fields = fields
+        )
     }
 
     /**
@@ -393,15 +431,28 @@ class WalletAccessibilityService : AccessibilityService() {
         observedActiveWindowId: Int,
         nowMonoMs: Long
     ): Pair<MismatchRebindSlot?, String> {
-        if (!staleToken.allowMismatchRebind) return null to "rebind_rejected"
-        if (staleToken.pkg != ScreenBillParser.PKG_WECHAT) return null to "rebind_rejected"
+        val (slot, stage, _) = tryScheduleWeChatMismatchRebindWithReason(staleToken, observedActiveWindowId, nowMonoMs)
+        return slot to stage
+    }
+
+    internal fun tryScheduleWeChatMismatchRebindWithReason(
+        staleToken: TrailingScanToken,
+        observedActiveWindowId: Int,
+        nowMonoMs: Long
+    ): Triple<MismatchRebindSlot?, String, String> {
+        if (!staleToken.allowMismatchRebind) return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
+        if (staleToken.pkg != ScreenBillParser.PKG_WECHAT) return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
         if (observedActiveWindowId == -1 || observedActiveWindowId == staleToken.expectedWindowId) {
-            return null to "rebind_rejected"
+            return Triple(null, "rebind_rejected", "NO_CLASS_EVIDENCE")
         }
         return synchronized(scheduleLock) {
-            if (!isBindGenerationActive(staleToken.expectedBindGen)) return@synchronized null to "rebind_rejected"
-            if (currentSessionId() != staleToken.expectedSessionId) return@synchronized null to "rebind_rejected"
-            val (trustedCls, rejectStage) = resolveTrustedRebindEvidenceLocked(
+            if (!isBindGenerationActive(staleToken.expectedBindGen)) {
+                return@synchronized Triple(null, "rebind_rejected", "STALE_SESSION")
+            }
+            if (currentSessionId() != staleToken.expectedSessionId) {
+                return@synchronized Triple(null, "rebind_rejected", "STALE_SESSION")
+            }
+            val (trustedCls, rejectStage, rejectReason) = resolveTrustedRebindEvidenceLocked(
                 pkg = staleToken.pkg,
                 targetWindowId = observedActiveWindowId,
                 expectedSessionId = staleToken.expectedSessionId
@@ -414,7 +465,7 @@ class WalletAccessibilityService : AccessibilityService() {
                     deferredReadyRebindSlot = null
                     deferredReadyExpiresMonoMs = 0L
                 }
-                return@synchronized null to rejectStage
+                return@synchronized Triple(null, rejectStage, rejectReason)
             }
             val existing = pendingRebindSlot
             if (existing != null &&
@@ -424,7 +475,7 @@ class WalletAccessibilityService : AccessibilityService() {
                 existing.expectedBindGen == staleToken.expectedBindGen
             ) {
                 // Coalesce without postponing the original fixed deadline
-                return@synchronized null to "rebind_pending"
+                return@synchronized Triple(null, "rebind_pending", "NONE")
             }
             val superseded = existing != null
             pendingRebindRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -437,7 +488,7 @@ class WalletAccessibilityService : AccessibilityService() {
                 deadlineMonoMs = nowMonoMs + MISMATCH_REBIND_DELAY_MS
             )
             pendingRebindSlot = newSlot
-            newSlot to (if (superseded) "rebind_superseded" else "rebind_pending")
+            Triple(newSlot, if (superseded) "rebind_superseded" else "rebind_pending", "NONE")
         }
     }
 
@@ -470,7 +521,7 @@ class WalletAccessibilityService : AccessibilityService() {
             if (!isBindGenerationActive(slot.expectedBindGen) || currentSessionId() != slot.expectedSessionId) {
                 return@synchronized false
             }
-            val (trustedCls, _) = resolveTrustedRebindEvidenceLocked(
+            val (trustedCls, _, _) = resolveTrustedRebindEvidenceLocked(
                 pkg = slot.pkg,
                 targetWindowId = slot.targetWindowId,
                 expectedSessionId = slot.expectedSessionId
@@ -509,7 +560,7 @@ class WalletAccessibilityService : AccessibilityService() {
                 isBindGenerationActive(candidate.expectedBindGen) &&
                 currentSessionId() == candidate.expectedSessionId
             ) {
-                val (trustedCls, _) = resolveTrustedRebindEvidenceLocked(
+                val (trustedCls, _, _) = resolveTrustedRebindEvidenceLocked(
                     pkg = candidate.pkg,
                     targetWindowId = candidate.targetWindowId,
                     expectedSessionId = candidate.expectedSessionId
@@ -529,14 +580,12 @@ class WalletAccessibilityService : AccessibilityService() {
         observedActiveWindowId: Int
     ) {
         val nowMono = SystemClock.elapsedRealtime()
-        val (slot, stage) = tryScheduleWeChatMismatchRebind(staleToken, observedActiveWindowId, nowMono)
+        val (slot, stage, reasonCode) = tryScheduleWeChatMismatchRebindWithReason(staleToken, observedActiveWindowId, nowMono)
         if (slot == null) {
             if (stage == "rebind_pending") {
-                appOrNull?.diagnosticLogs?.record(
-                    category = "A11Y",
-                    action = "SCAN",
-                    fields = mapOf("pkgBucket" to "WECHAT", "stage" to stage, "windowBucket" to "None")
-                )
+                recordRebindDiagnosticRateLimited(stage, "NONE", nowMono)
+            } else if (stage == "rebind_rejected" || stage == "blocked_window_class") {
+                recordRebindDiagnosticRateLimited(stage, reasonCode, nowMono)
             }
             return
         }
@@ -631,9 +680,9 @@ class WalletAccessibilityService : AccessibilityService() {
         nowMs: Long,
         onCaptureAccepted: ((com.walletwatcher.app.core.ScreenBillCapture, Long) -> Unit)? = null
     ): ScreenProcessOutcome {
-        val (trustedClass, rejectStage) = synchronized(scheduleLock) {
+        val (trustedClass, rejectStage, _) = synchronized(scheduleLock) {
             if (!isBindGenerationActive(slot.expectedBindGen) || currentSessionId() != slot.expectedSessionId) {
-                return@synchronized null to "stale_session"
+                return@synchronized Triple(null, "stale_session", "STALE_SESSION")
             }
             resolveTrustedRebindEvidenceLocked(
                 pkg = slot.pkg,
@@ -1061,6 +1110,15 @@ class WalletAccessibilityService : AccessibilityService() {
                     "textCount" to outcome.textCount,
                     "elapsedMs" to outcome.elapsedMs
                 )
+            )
+        }
+        if (outcome.stage == "password_field" || outcome.stage == "blocked_window_class") {
+            val reason = if (outcome.stage == "blocked_window_class") "BLOCKED_UI" else "NONE"
+            recordRebindDiagnosticRateLimited(
+                stage = outcome.stage,
+                reasonCode = reason,
+                nowMonoMs = nowMonoMs,
+                pkgBucket = pkgBucket
             )
         }
         val wrote = recordDiagnosticsToTargets(
