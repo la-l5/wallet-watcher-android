@@ -26,6 +26,25 @@ data class AiParseResult(
 
 object AiClient {
 
+    private const val MAX_CLOUD_RESPONSE_BYTES = 64 * 1024
+
+    internal fun readBoundedUtf8(stream: java.io.InputStream, maxBytes: Int): String {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            total += n
+            if (total > maxBytes) {
+                throw java.io.IOException("AI response exceeded byte limit")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
     val ALLOWED_CATEGORIES: Set<String> = setOf(
         "餐饮", "交通", "购物", "娱乐订阅", "居住缴费", "医疗健康", "日用", "人情转账", "手续费",
         "工资收入", "投资收益", "副业/其他收入", "退款冲抵", "AA/报销冲抵", "内部流转", "忽略提醒"
@@ -180,7 +199,7 @@ object AiClient {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(bodyObj.toString()) }
             val code = conn.responseCode
             checkHttpStatus(code)
-            val rawResp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val rawResp = conn.inputStream.use { readBoundedUtf8(it, MAX_CLOUD_RESPONSE_BYTES) }
             val respJson = JSONObject(rawResp)
             var content = respJson
                 .getJSONArray("choices")

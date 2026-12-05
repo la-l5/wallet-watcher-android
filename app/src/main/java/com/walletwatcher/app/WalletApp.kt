@@ -32,6 +32,16 @@ class WalletApp : Application() {
 
     val diagnosticLogs: DiagnosticLogBuffer = DiagnosticLogBuffer(capacity = 200)
 
+    private val defaultCloudAiStore: com.walletwatcher.app.core.SecureCloudAiStore by lazy {
+        com.walletwatcher.app.core.SecureCloudAiStore.createAndroid(this)
+    }
+
+    @Volatile
+    internal var cloudAiStoreOverride: com.walletwatcher.app.core.SecureCloudAiStore? = null
+
+    val cloudAiStore: com.walletwatcher.app.core.SecureCloudAiStore
+        get() = cloudAiStoreOverride ?: defaultCloudAiStore
+
     val ocrEngine: OfflineOcrEngine by lazy {
         OfflineOcrEngine(
             assetProvider = OcrAssetProvider { assetName ->

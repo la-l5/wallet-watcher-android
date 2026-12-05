@@ -43,47 +43,64 @@
             android:hint="常用券商名（逗号分隔，识别银证转账）"
             android:inputType="text" />
 
-        <!-- Optional cloud AI API UI temporarily hidden while running pure-offline beta; core code kept intact -->
+        <!-- Optional manual-only DeepSeek single-transaction classification (Keystore AES-GCM no-backup storage) -->
         <LinearLayout
             android:id="@+id/layoutAiApiSection"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:visibility="gone">
+            android:orientation="vertical">
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
-                android:text="可选大模型 API（默认纯离线运行，零遥测，不内置作者 Key）"
+                android:text="可选 DeepSeek 智能分类（默认关闭 · 仅手动单笔触发）"
                 android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="固定官方 HTTPS 接口（api.deepseek.com），仅发送脱敏后的商户名与收支方向，绝不发送金额、原通知或截图；API Key 由系统 Keystore AES-GCM 加密存放在本机无备份目录，不进入账本备份。自动记账核心始终 100% 离线运行。"
+                android:textColor="@color/text_muted"
+                android:textSize="11sp" />
 
             <CheckBox
                 android:id="@+id/cbUseRealApi"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="启用自有 OpenAI 兼容 API（取消勾选则完全离线零网络请求）" />
+                android:text="启用 DeepSeek 单笔智能分类建议" />
 
-            <EditText
-                android:id="@+id/etBaseUrl"
+            <TextView
+                android:id="@+id/tvCloudAiStatus"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="HTTPS Base URL（默认 https://api.deepseek.com）"
-                android:inputType="textUri" />
+                android:text="状态：未配置 API Key（纯离线）"
+                android:textColor="@color/text_muted"
+                android:textSize="11sp" />
 
             <EditText
                 android:id="@+id/etModel"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="Model 名称（默认 deepseek-chat）"
+                android:hint="DeepSeek 模型名（默认 deepseek-chat）"
                 android:inputType="text" />
 
             <EditText
                 android:id="@+id/etApiKey"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="自有 API Key（仅存本机，不进入加密备份）"
+                android:hint="DeepSeek API Key（留空保持已有密钥，点下方可清空）"
                 android:inputType="textPassword" />
+
+            <Button
+                android:id="@+id/btnClearCloudAiKey"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_marginTop="4dp"
+                android:text="清空已存 API Key 并关闭"
+                android:textSize="11sp" />
         </LinearLayout>
 
         <TextView

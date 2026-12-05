@@ -55,6 +55,9 @@ import com.walletwatcher.app.core.BillImportException
 import com.walletwatcher.app.core.BillImportReport
 import com.walletwatcher.app.core.BillPasswordRequiredException
 import com.walletwatcher.app.core.BillWrongPasswordException
+import com.walletwatcher.app.core.DeepSeekClassifierClient
+import com.walletwatcher.app.core.DeepSeekClassifyResult
+import com.walletwatcher.app.core.DeepSeekMerchantPrepareResult
 import com.walletwatcher.app.core.DiagnosticEnvSnapshot
 import com.walletwatcher.app.core.EditTransactionResult
 import com.walletwatcher.app.core.ExternalIntentGuard
@@ -134,8 +137,21 @@ class MainActivity : AppCompatActivity() {
     private var ocrJob: kotlinx.coroutines.Job? = null
     private var wechatLinkJob: kotlinx.coroutines.Job? = null
     private val activeWeChatLinkAbort = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+    private val aiClassifyCoordinator = com.walletwatcher.app.core.AiClassifyRequestCoordinator()
     private val ocrBatchBusy = AtomicBoolean(false)
     private val externalBillIntakeBusy = AtomicBoolean(false)
+
+    private fun dispatchDetachedAiCancel(detached: com.walletwatcher.app.core.AiClassifyRequestCoordinator.DetachedCancel?) {
+        if (detached == null) return
+        detached.job?.cancel()
+        detached.abortFn?.let { fn ->
+            app.appScope.launch(Dispatchers.IO) { runCatching { fn() } }
+        }
+    }
+
+    private val cloudAiInvalidationListener: () -> Unit = {
+        dispatchDetachedAiCancel(aiClassifyCoordinator.detachActiveForCancel())
+    }
 
     private var activePipelineRefresher: (() -> Unit)? = null
 
@@ -190,6 +206,12 @@ class MainActivity : AppCompatActivity() {
                     val bytes = contentResolver.openInputStream(uri)?.use {
                         BackupCodec.readBoundedBytes(it, BackupCodec.MAX_CONTAINER_BYTES)
                     } ?: throw BackupException("无法读取备份文件")
+                    // Disable cloud AI BEFORE restore; abort restore if persisting disabled state fails
+                    try {
+                        app.cloudAiStore.disableBeforeRestoreOrThrow()
+                    } catch (e: Exception) {
+                        throw BackupException("恢复前禁用云端 AI 配置落盘失败，已中止恢复以保障安全")
+                    }
                     val report = app.backupManager.restoreEncryptedBackup(bytes, pwd)
                     val summaryLine = report.currencyChecks.joinToString("，") { c ->
                         "${c.currency} ${c.txCount}笔/${MoneyMath.formatUnsignedMinor(c.totalAmountMinor, c.currency, c.scale)}"
@@ -311,6 +333,7 @@ class MainActivity : AppCompatActivity() {
         requestPostNotificationIfNeeded()
         app.engine.addOnChangeListener(engineListener)
         app.addServiceStateListener(serviceStateListener)
+        app.cloudAiStore.addInvalidationListener(cloudAiInvalidationListener)
         refreshUi()
         if (savedInstanceState == null) {
             handleExternalIntakeIntent(intent)
@@ -340,10 +363,12 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         app.engine.removeOnChangeListener(engineListener)
         app.removeServiceStateListener(serviceStateListener)
+        app.cloudAiStore.removeInvalidationListener(cloudAiInvalidationListener)
         activePipelineRefresher = null
         refreshJob?.cancel()
         updateJob?.cancel()
         ocrJob?.cancel()
+        dispatchDetachedAiCancel(aiClassifyCoordinator.detachActiveForCancel())
         activeWeChatLinkAbort.getAndSet(null)?.let { abortFn ->
             app.appScope.launch(Dispatchers.IO) { runCatching { abortFn() } }
         }
@@ -1031,6 +1056,7 @@ class MainActivity : AppCompatActivity() {
         val layoutQuickCategorySection = view.findViewById<LinearLayout>(R.id.layoutQuickCategorySection)
         val cbRememberMerchantRule = view.findViewById<CheckBox>(R.id.cbRememberMerchantRule)
         val chipGroupCategories = view.findViewById<ChipGroup>(R.id.chipGroupCategories)
+        val btnDetailAiClassify = view.findViewById<Button>(R.id.btnDetailAiClassify)
         val etDetailMerchant = view.findViewById<EditText>(R.id.etDetailMerchant)
         val etDetailSummary = view.findViewById<EditText>(R.id.etDetailSummary)
         val btnDetailSaveText = view.findViewById<Button>(R.id.btnDetailSaveText)
@@ -1233,6 +1259,145 @@ class MainActivity : AppCompatActivity() {
                 }
             } else {
                 layoutQuickCategorySection.visibility = View.GONE
+            }
+
+            btnDetailAiClassify.setOnClickListener {
+                val typedMerchant = etDetailMerchant.text.toString().trim()
+                if (typedMerchant != currentTx.merchant.trim()) {
+                    Toast.makeText(
+                        this,
+                        "请先点击「保存商户与摘要修改」，再对已保存的商户标签发起智能分类",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setOnClickListener
+                }
+                val savedMerchant = currentTx.merchant
+                val targetDirection = currentTx.direction
+                val settings = app.cloudAiStore.loadSettings()
+                if (!settings.enabled || !settings.hasApiKey) {
+                    Toast.makeText(
+                        this,
+                        "请先在右上角「设置/备份」中开启 DeepSeek 智能分类并填写 API Key",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setOnClickListener
+                }
+                val prep = DeepSeekClassifierClient.prepareMerchantLabelForCloud(savedMerchant, app.engine.profile)
+                if (prep is DeepSeekMerchantPrepareResult.Rejected) {
+                    Toast.makeText(this, prep.errorCode.userMessage, Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                val outboundLabel = (prep as DeepSeekMerchantPrepareResult.Ready).cleanMerchantLabel
+                val dirText = if (targetDirection == TxDirection.EXPENSE) "支出 (EXPENSE)" else "收入 (INCOME)"
+                val expectedGen = app.cloudAiStore.currentGeneration()
+                val expectedTxId = currentTx.id
+                val expectedRev = currentTx.revision
+
+                AlertDialog.Builder(this)
+                    .setTitle("确认发送给 DeepSeek 分类")
+                    .setMessage(
+                        "即将向官方接口（https://api.deepseek.com）仅发送以下两项字段：\n\n" +
+                            "• 商户标签：$outboundLabel\n" +
+                            "• 收支方向：$dirText\n\n" +
+                            "绝不发送金额、原通知、OCR 原文、截图或备注。点击取消则零联网。"
+                    )
+                    .setPositiveButton("确认发送") { _, _ ->
+                        val (reqToken, prevCancel) = aiClassifyCoordinator.startNewRequest()
+                        dispatchDetachedAiCancel(prevCancel)
+                        val loadingDialog = AlertDialog.Builder(this)
+                            .setTitle("DeepSeek 分类中")
+                            .setMessage("正在请求分类建议（最多 15 秒）…")
+                            .setNegativeButton("取消") { _, _ ->
+                                dispatchDetachedAiCancel(aiClassifyCoordinator.detachTokenForCancel(reqToken))
+                            }
+                            .setOnCancelListener {
+                                dispatchDetachedAiCancel(aiClassifyCoordinator.detachTokenForCancel(reqToken))
+                            }
+                            .show()
+
+                        val job = screenScope.launch(Dispatchers.IO) {
+                            try {
+                                val result = DeepSeekClassifierClient.classifyConfirmedSingle(
+                                    store = app.cloudAiStore,
+                                    expectedGeneration = expectedGen,
+                                    confirmedMerchantLabel = outboundLabel,
+                                    direction = targetDirection,
+                                    profile = app.engine.profile,
+                                    isCancelled = { reqToken.isCancelled() || !isActive },
+                                    onAbortHandle = { fn -> aiClassifyCoordinator.registerAbort(reqToken, fn) }
+                                )
+                                withContext(Dispatchers.Main) {
+                                    runCatching { loadingDialog.dismiss() }
+                                    if (isDestroyed || isFinishing || !sheet.isShowing || reqToken.isCancelled()) return@withContext
+                                    if (app.cloudAiStore.currentGeneration() != expectedGen) return@withContext
+                                    when (result) {
+                                        is DeepSeekClassifyResult.Success -> {
+                                            val suggested = result.suggestedCategory
+                                            AlertDialog.Builder(this@MainActivity)
+                                                .setTitle("DeepSeek 分类建议")
+                                                .setMessage("建议将「$outboundLabel」归类为「$suggested」。\n\n是否应用该分类？")
+                                                .setPositiveButton("应用分类") { _, _ ->
+                                                    val remember = cbRememberMerchantRule.isChecked && !AiClient.isGenericMerchant(outboundLabel)
+                                                    app.appScope.launch {
+                                                        val editRes = app.engine.editTransaction(
+                                                            txId = expectedTxId,
+                                                            expectedRevision = expectedRev,
+                                                            newCategory = suggested,
+                                                            confirmReviewed = false,
+                                                            saveMerchantRule = remember
+                                                        )
+                                                        val refreshed = app.engine.store.getTransaction(expectedTxId)
+                                                        val refreshedSources = app.engine.store.listSourcesForTransaction(expectedTxId)
+                                                        val refreshedChange = app.engine.findLatestUndoableChangeForTransaction(expectedTxId)
+                                                        val refreshedAction = refreshed?.id?.let { app.engine.findDetailMergeAction(it) }
+                                                        withContext(Dispatchers.Main) {
+                                                            if (isDestroyed || isFinishing || !sheet.isShowing) return@withContext
+                                                            when (editRes) {
+                                                                is EditTransactionResult.Updated -> {
+                                                                    if (refreshed != null) {
+                                                                        renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
+                                                                    }
+                                                                    val msg = if (editRes.ruleSaved) "已应用「$suggested」并记住该商户规则" else "已应用「$suggested」"
+                                                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                                                }
+                                                                is EditTransactionResult.RuleOnlySaved -> {
+                                                                    if (refreshed != null) {
+                                                                        renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = false, mergeAction = refreshedAction)
+                                                                    }
+                                                                    Toast.makeText(this@MainActivity, "已记住该商户分类规则：「$suggested」", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                                is EditTransactionResult.RevisionConflict -> {
+                                                                    if (refreshed != null) {
+                                                                        renderSheetState(refreshed, refreshedSources, refreshedChange, syncInputs = true, mergeAction = refreshedAction)
+                                                                    }
+                                                                    Toast.makeText(this@MainActivity, "该账单已在后台更新，已刷新最新内容，请重新操作", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                                else -> Unit
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                .setNegativeButton("取消", null)
+                                                .show()
+                                        }
+                                        is DeepSeekClassifyResult.Failure -> {
+                                            if (result.errorCode != com.walletwatcher.app.core.DeepSeekErrorCode.CANCELLED) {
+                                                Toast.makeText(this@MainActivity, result.errorCode.userMessage, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    }
+                                }
+                            } finally {
+                                aiClassifyCoordinator.finishToken(reqToken)
+                                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                                    runCatching { loadingDialog.dismiss() }
+                                }
+                            }
+                        }
+                        aiClassifyCoordinator.registerJob(reqToken, job)
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
             }
 
             // Quick correction rows
@@ -1602,6 +1767,10 @@ class MainActivity : AppCompatActivity() {
 
         btnDetailOpenApp.setOnClickListener {
             openDeepLink(currentTx)
+        }
+
+        sheet.setOnDismissListener {
+            dispatchDetachedAiCancel(aiClassifyCoordinator.detachActiveForCancel())
         }
 
         // Initial fast render, then hydrate linked sources & undo state from IO thread
@@ -2080,14 +2249,8 @@ class MainActivity : AppCompatActivity() {
                                 AlertDialog.Builder(this@MainActivity)
                                     .setTitle("直连下载未完成")
                                     .setMessage(result.errorCode.userMessage)
-                                    .setPositiveButton("用浏览器打开原链接") { _, _ ->
-                                        runCatching {
-                                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(link.canonicalUrl))
-                                                .addCategory(Intent.CATEGORY_BROWSABLE)
-                                            startActivity(viewIntent)
-                                        }.onFailure {
-                                            Toast.makeText(this@MainActivity, "未找到可用浏览器，请回到微信内用浏览器打开", Toast.LENGTH_LONG).show()
-                                        }
+                                    .setPositiveButton("从文件导入") { _, _ ->
+                                        launchOfficialBillPicker()
                                     }
                                     .setNegativeButton("关闭", null)
                                     .show()
@@ -2579,6 +2742,11 @@ class MainActivity : AppCompatActivity() {
         val etAliases = view.findViewById<EditText>(R.id.etAliases)
         val etCardTails = view.findViewById<EditText>(R.id.etCardTails)
         val etBrokers = view.findViewById<EditText>(R.id.etBrokers)
+        val cbUseRealApi = view.findViewById<CheckBox>(R.id.cbUseRealApi)
+        val tvCloudAiStatus = view.findViewById<TextView>(R.id.tvCloudAiStatus)
+        val etModel = view.findViewById<EditText>(R.id.etModel)
+        val etApiKey = view.findViewById<EditText>(R.id.etApiKey)
+        val btnClearCloudAiKey = view.findViewById<Button>(R.id.btnClearCloudAiKey)
         val btnImportOfficialBill = view.findViewById<Button>(R.id.btnImportOfficialBill)
         val btnExportCsv = view.findViewById<Button>(R.id.btnExportCsv)
         val btnExportBackup = view.findViewById<Button>(R.id.btnExportBackup)
@@ -2596,6 +2764,46 @@ class MainActivity : AppCompatActivity() {
         etCardTails.setText(p.ownCardTails.joinToString(","))
         etBrokers.setText(p.brokers.joinToString(","))
 
+        val cloudSettings = app.cloudAiStore.loadSettings()
+        cbUseRealApi.isChecked = cloudSettings.enabled
+        etModel.setText(cloudSettings.model)
+        etApiKey.setText("")
+        fun renderCloudStatus(s: com.walletwatcher.app.core.CloudAiSettings) {
+            tvCloudAiStatus.text = when {
+                s.enabled && s.hasApiKey -> "状态：已启用（已加密保存 API Key · 模型 ${s.model}）"
+                s.hasApiKey -> "状态：已关闭（已加密保存 API Key，当前纯离线）"
+                else -> "状态：未配置 API Key（纯离线）"
+            }
+        }
+        renderCloudStatus(cloudSettings)
+        btnClearCloudAiKey.setOnClickListener {
+            btnClearCloudAiKey.isEnabled = false
+            screenScope.launch(Dispatchers.IO) {
+                val clearResult = runCatching { app.cloudAiStore.clearApiKeyAndDisable() }
+                val actualSettings = clearResult.getOrElse { app.cloudAiStore.loadSettings() }
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed) return@withContext
+                    btnClearCloudAiKey.isEnabled = true
+                    cbUseRealApi.isChecked = actualSettings.enabled
+                    etApiKey.setText("")
+                    renderCloudStatus(actualSettings)
+                    if (clearResult.isSuccess) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已清空 DeepSeek API Key 并关闭云端分类",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "清空 DeepSeek 配置写盘失败，已强制关闭云端分类，请检查存储空间后重试",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+
         val dialog = AlertDialog.Builder(this)
             .setTitle("档案、备份与更新")
             .setView(view)
@@ -2607,16 +2815,45 @@ class MainActivity : AppCompatActivity() {
                     ownCardTails = splitCsv(etCardTails.text.toString()),
                     brokers = splitCsv(etBrokers.text.toString()).ifEmpty { UserProfile().brokers }
                 )
+                val wantCloudEnabled = cbUseRealApi.isChecked
+                val modelInput = etModel.text.toString().trim().ifBlank { DeepSeekClassifierClient.DEFAULT_MODEL }
+                val apiKeyRaw = etApiKey.text.toString()
+                val newKeyParam: String? = if (apiKeyRaw.isBlank()) null else apiKeyRaw.trim()
+
+                if (!DeepSeekClassifierClient.isValidModelName(modelInput)) {
+                    Toast.makeText(this@MainActivity, "DeepSeek 模型名格式不合法，未保存云端配置", Toast.LENGTH_LONG).show()
+                }
                 app.appScope.launch {
                     app.engine.updateProfile(newProfile)
+                    val modelValid = DeepSeekClassifierClient.isValidModelName(modelInput)
+                    val savedCloudResult = if (modelValid) {
+                        runCatching {
+                            app.cloudAiStore.saveSettings(
+                                enabled = wantCloudEnabled,
+                                model = modelInput,
+                                newApiKey = newKeyParam
+                            )
+                        }
+                    } else {
+                        null
+                    }
                     if (app.engine.aiConfig.mode != AiConfig.MODE_LOCAL) {
                         val localAi = AiConfig(mode = AiConfig.MODE_LOCAL)
                         app.engine.updateAiConfig(newConfig = localAi, persistConfig = localAi)
                     }
                     withContext(Dispatchers.Main) {
+                        val savedCloud = savedCloudResult?.getOrNull()
+                        val cloudHint = when {
+                            !modelValid -> "（本地档案已保存，DeepSeek 模型名不合法未修改）"
+                            savedCloudResult != null && savedCloudResult.isFailure -> "（本地档案已保存，DeepSeek 配置写入失败）"
+                            savedCloud == null -> "（本地档案已保存）"
+                            savedCloud.enabled -> "（已启用 DeepSeek 单笔分类，自动记账保持纯离线）"
+                            wantCloudEnabled && !savedCloud.hasApiKey -> "（未填 API Key，DeepSeek 保持关闭）"
+                            else -> "（纯离线本地解析）"
+                        }
                         Toast.makeText(
                             this@MainActivity,
-                            "已保存：自己人档案已更新（纯离线本地解析）",
+                            "已保存$cloudHint",
                             Toast.LENGTH_SHORT
                         ).show()
                     }

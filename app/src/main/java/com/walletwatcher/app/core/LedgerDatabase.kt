@@ -732,26 +732,33 @@ class LedgerDatabase(
         val defaultCfg = AiConfig(
             mode = AiConfig.MODE_LOCAL,
             baseUrl = BuildConfig.DEFAULT_AI_BASE_URL,
-            apiKey = BuildConfig.DEFAULT_AI_API_KEY,
+            apiKey = "",
             model = BuildConfig.DEFAULT_AI_MODEL
         )
         val raw = loadSettingJson(readableDatabase, "ai_config") ?: return defaultCfg
-        val obj = JSONObject(raw)
-        val endpoint = obj.optString("baseUrl", defaultCfg.baseUrl).ifBlank { defaultCfg.baseUrl }
-        AiConfig(
-            mode = obj.optString("mode", defaultCfg.mode),
-            baseUrl = endpoint,
-            apiKey = effectiveKey(obj.optString("apiKey", ""), endpoint, defaultCfg.baseUrl, defaultCfg.apiKey),
-            model = obj.optString("model", defaultCfg.model).ifBlank { defaultCfg.model },
-            timeoutMs = obj.optInt("timeoutMs", 15000)
-        )
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return defaultCfg
+        val hadLegacySecretOrCloud = obj.optString("apiKey", "").isNotBlank() ||
+            obj.optString("mode", AiConfig.MODE_LOCAL) != AiConfig.MODE_LOCAL
+        if (hadLegacySecretOrCloud) {
+            // Scrub any legacy plaintext API key from SQLite and force auto-bookkeeping local-only
+            val scrubbed = JSONObject().apply {
+                put("mode", AiConfig.MODE_LOCAL)
+                put("baseUrl", defaultCfg.baseUrl)
+                put("apiKey", "")
+                put("model", defaultCfg.model)
+                put("timeoutMs", obj.optInt("timeoutMs", 15000))
+            }
+            runCatching { saveSettingJson(writableDatabase, "ai_config", scrubbed.toString()) }
+        }
+        defaultCfg.copy(timeoutMs = obj.optInt("timeoutMs", 15000))
     }
 
     override fun saveAiConfig(config: AiConfig) = synchronized(lock) {
+        // Never persist plaintext API keys in SQLite; optional cloud keys live solely in AndroidKeyStore no-backup storage.
         val obj = JSONObject().apply {
-            put("mode", config.mode)
+            put("mode", AiConfig.MODE_LOCAL)
             put("baseUrl", config.baseUrl)
-            put("apiKey", config.apiKey)
+            put("apiKey", "")
             put("model", config.model)
             put("timeoutMs", config.timeoutMs)
         }
@@ -819,7 +826,13 @@ class LedgerDatabase(
             throw BackupException("恢复前校验失败：分币种汇总不匹配")
         }
 
-        val preservedAiConfigRaw = runCatching { loadSettingJson(readableDatabase, "ai_config") }.getOrNull()
+        val sanitizedLocalAiJson = JSONObject().apply {
+            put("mode", AiConfig.MODE_LOCAL)
+            put("baseUrl", BuildConfig.DEFAULT_AI_BASE_URL)
+            put("apiKey", "")
+            put("model", BuildConfig.DEFAULT_AI_MODEL)
+            put("timeoutMs", 15000)
+        }.toString()
 
         val tmpDbName = "${dbName}.restore_tmp_${UUID.randomUUID().toString().take(8)}"
         val tmpDbFile = appContext.getDatabasePath(tmpDbName)
@@ -832,9 +845,7 @@ class LedgerDatabase(
             tmpDb.beginTransaction()
             try {
                 saveProfileToDb(tmpDb, snapshot.profile)
-                if (preservedAiConfigRaw != null) {
-                    saveSettingJson(tmpDb, "ai_config", preservedAiConfigRaw)
-                }
+                saveSettingJson(tmpDb, "ai_config", sanitizedLocalAiJson)
                 for (r in snapshot.userRules) insertUserRule(tmpDb, r)
                 for (s in snapshot.sources) insertSource(tmpDb, s)
                 for (tx in snapshot.transactions) insertTransaction(tmpDb, tx)

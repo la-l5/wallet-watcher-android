@@ -199,6 +199,15 @@
                 app:chipSpacingVertical="4dp"
                 app:selectionRequired="true"
                 app:singleSelection="true" />
+
+            <Button
+                android:id="@+id/btnDetailAiClassify"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="36dp"
+                android:layout_marginTop="6dp"
+                android:text="DeepSeek 智能分类建议（仅发送脱敏商户名）"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- 商户与商品备注快捷编辑 -->
