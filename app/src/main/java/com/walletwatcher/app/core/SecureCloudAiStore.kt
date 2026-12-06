@@ -7,6 +7,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.security.KeyStore
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
@@ -16,12 +18,14 @@ import javax.crypto.spec.GCMParameterSpec
 
 data class CloudAiSettings(
     val enabled: Boolean = false,
+    val autoGateEnabled: Boolean = false,
     val model: String = DeepSeekClassifierClient.DEFAULT_MODEL,
     val hasApiKey: Boolean = false,
-    val endpointId: String = DeepSeekClassifierClient.ENDPOINT_ID
+    val endpointId: String = DeepSeekClassifierClient.ENDPOINT_ID,
+    val creditRepaymentPolicy: CreditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE
 ) {
     override fun toString(): String =
-        "CloudAiSettings(enabled=$enabled, model=$model, hasApiKey=$hasApiKey, endpointId=$endpointId)"
+        "CloudAiSettings(enabled=$enabled, autoGateEnabled=$autoGateEnabled, model=$model, hasApiKey=$hasApiKey, endpointId=$endpointId, creditRepaymentPolicy=$creditRepaymentPolicy)"
 }
 
 /**
@@ -56,9 +60,11 @@ class SecureCloudAiStore internal constructor(
     private val lock = Any()
     private val generation = AtomicLong(1L)
     private var runtimeForceDisabled: Boolean = false
+    private var runtimeAutoGateForceDisabled: Boolean = false
     private val invalidationListeners = CopyOnWriteArrayList<() -> Unit>()
     private val secretFile: File get() = File(storageDir, SECRET_FILE_NAME)
     private val metaFile: File get() = File(storageDir, META_FILE_NAME)
+    private val autoGateTokenFile: File get() = File(storageDir, AUTOGATE_TOKEN_FILE_NAME)
 
     fun currentGeneration(): Long = generation.get()
 
@@ -76,23 +82,90 @@ class SecureCloudAiStore internal constructor(
         }
     }
 
+    private fun currentSecretDigestLocked(): String? {
+        if (!secretFile.exists() || secretFile.length() <= IV_LENGTH_BYTES + 16) return null
+        val bytes = runCatching { secretFile.readBytes() }.getOrNull() ?: return null
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun readAutoGateTokenLocked(): Pair<String, String>? {
+        if (!autoGateTokenFile.exists() || !autoGateTokenFile.isFile) return null
+        val raw = runCatching { autoGateTokenFile.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return null
+        val parts = raw.split('|')
+        if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) return null
+        return parts[0] to parts[1]
+    }
+
+    private fun deleteAutoGateTokenFileLocked() {
+        if (!autoGateTokenFile.exists()) return
+        runCatching { autoGateTokenFile.delete() }
+    }
+
     fun loadSettings(): CloudAiSettings = synchronized(lock) {
         val meta = readMetaLocked()
-        val hasSecret = secretFile.exists() && secretFile.length() > IV_LENGTH_BYTES + 16
+        val secretDigest = currentSecretDigestLocked()
+        val hasSecret = secretDigest != null
         val endpointBound = meta.endpointId == DeepSeekClassifierClient.ENDPOINT_ID
+        val effectiveEnabled = !runtimeForceDisabled && meta.enabled && hasSecret && endpointBound
+        val tokenPair = readAutoGateTokenLocked()
+        val autoGateTokenBound = tokenPair != null &&
+            !meta.autoGateAuthId.isNullOrBlank() &&
+            !meta.autoGateSecretDigest.isNullOrBlank() &&
+            tokenPair.first == meta.autoGateAuthId &&
+            tokenPair.second == secretDigest &&
+            meta.autoGateSecretDigest == secretDigest
+        val effectiveAutoGate = effectiveEnabled &&
+            !runtimeAutoGateForceDisabled &&
+            meta.autoGateEnabled &&
+            autoGateTokenBound
         CloudAiSettings(
-            enabled = !runtimeForceDisabled && meta.enabled && hasSecret && endpointBound,
+            enabled = effectiveEnabled,
+            autoGateEnabled = effectiveAutoGate,
             model = meta.model,
             hasApiKey = hasSecret && endpointBound,
-            endpointId = DeepSeekClassifierClient.ENDPOINT_ID
+            endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
+            creditRepaymentPolicy = meta.creditRepaymentPolicy
         )
+    }
+
+    /**
+     * Returns the persisted, non-reusable authorization UUID ONLY when automatic pre-ledger AI
+     * gatekeeping is actively authorized in-process, backed by the independent persisted token file
+     * ([AUTOGATE_TOKEN_FILE_NAME]), AND cryptographically bound via SHA-256 to the exact current
+     * ciphertext file on disk (surviving both partial key-rotation writes and meta .tmp write failures across restarts).
+     */
+    fun currentAutoGateAuthId(): String? = synchronized(lock) {
+        if (runtimeForceDisabled || runtimeAutoGateForceDisabled) return@synchronized null
+        val meta = readMetaLocked()
+        val secretDigest = currentSecretDigestLocked() ?: return@synchronized null
+        val endpointBound = meta.endpointId == DeepSeekClassifierClient.ENDPOINT_ID
+        val authId = meta.autoGateAuthId?.takeIf { it.isNotBlank() }
+        val tokenPair = readAutoGateTokenLocked()
+        val tokenBound = tokenPair != null &&
+            authId != null &&
+            !meta.autoGateSecretDigest.isNullOrBlank() &&
+            tokenPair.first == authId &&
+            tokenPair.second == secretDigest &&
+            meta.autoGateSecretDigest == secretDigest
+        if (meta.enabled && meta.autoGateEnabled && endpointBound && tokenBound) {
+            authId
+        } else {
+            null
+        }
+    }
+
+    fun loadCreditRepaymentPolicy(): CreditRepaymentPolicy = synchronized(lock) {
+        readMetaLocked().creditRepaymentPolicy
     }
 
     fun saveSettings(
         enabled: Boolean,
         model: String,
         newApiKey: String?,
-        endpointId: String = DeepSeekClassifierClient.ENDPOINT_ID
+        endpointId: String = DeepSeekClassifierClient.ENDPOINT_ID,
+        autoGateEnabled: Boolean? = null,
+        creditRepaymentPolicy: CreditRepaymentPolicy? = null
     ): CloudAiSettings {
         var shouldInvalidate = false
         try {
@@ -100,12 +173,39 @@ class SecureCloudAiStore internal constructor(
                 val cleanModel = model.trim().ifBlank { DeepSeekClassifierClient.DEFAULT_MODEL }
                 require(DeepSeekClassifierClient.isValidModelName(cleanModel)) { "INVALID_MODEL" }
                 val prevMeta = readMetaLocked()
+                val prevSecretDigest = currentSecretDigestLocked()
+                val prevTokenPair = readAutoGateTokenLocked()
+                val prevAutoGateValid = !runtimeForceDisabled &&
+                    !runtimeAutoGateForceDisabled &&
+                    prevMeta.enabled &&
+                    prevMeta.autoGateEnabled &&
+                    prevMeta.endpointId == DeepSeekClassifierClient.ENDPOINT_ID &&
+                    prevSecretDigest != null &&
+                    prevTokenPair != null &&
+                    !prevMeta.autoGateAuthId.isNullOrBlank() &&
+                    prevTokenPair.first == prevMeta.autoGateAuthId &&
+                    prevTokenPair.second == prevSecretDigest &&
+                    prevMeta.autoGateSecretDigest == prevSecretDigest
+
+                // Never implicitly revive auto-gate from stale meta when the previous triple binding is invalid.
+                val targetAutoGate = autoGateEnabled ?: prevAutoGateValid
+                val targetRepaymentPolicy = creditRepaymentPolicy ?: prevMeta.creditRepaymentPolicy
                 val endpointChanged = prevMeta.endpointId != endpointId
                 val clearingKey = newApiKey != null && newApiKey.isBlank()
+                val keyReplaced = newApiKey != null && newApiKey.isNotBlank()
+                val autoGateChanged = prevAutoGateValid != targetAutoGate
                 if (!enabled || endpointChanged || clearingKey) {
                     runtimeForceDisabled = true
+                    runtimeAutoGateForceDisabled = true
                     generation.incrementAndGet()
                     shouldInvalidate = true
+                    deleteAutoGateTokenFileLocked()
+                } else if ((prevAutoGateValid || prevMeta.autoGateEnabled) && (!targetAutoGate || keyReplaced)) {
+                    // Mark invalidation BEFORE unlinking token so even an unexpected delete failure still notifies listeners.
+                    runtimeAutoGateForceDisabled = true
+                    generation.incrementAndGet()
+                    shouldInvalidate = true
+                    deleteAutoGateTokenFileLocked()
                 }
 
                 ensureStorageDirLocked()
@@ -124,19 +224,52 @@ class SecureCloudAiStore internal constructor(
                     }
                 }
 
-                val hasSecret = secretFile.exists() && secretFile.length() > IV_LENGTH_BYTES + 16
+                val currentSecretDigest = currentSecretDigestLocked()
+                val hasSecret = currentSecretDigest != null
                 val effectiveEnabled = enabled && hasSecret && endpointId == DeepSeekClassifierClient.ENDPOINT_ID
+                val effectiveAutoGate = effectiveEnabled && targetAutoGate
+                // Reuse previous UUID ONLY when the previous triple binding (meta + token + secret digest) was valid
+                // and neither endpoint nor key changed; otherwise ALWAYS mint a brand-new UUID on explicit re-enable.
+                val canReusePrevAuthId = prevAutoGateValid &&
+                    !endpointChanged &&
+                    !keyReplaced &&
+                    prevSecretDigest == currentSecretDigest
+                val nextAutoGateAuthId = when {
+                    !effectiveAutoGate -> null
+                    canReusePrevAuthId -> prevMeta.autoGateAuthId
+                    else -> UUID.randomUUID().toString()
+                }
+                val nextAutoGateSecretDigest = if (effectiveAutoGate) currentSecretDigest else null
                 val metaJson = JSONObject().apply {
                     put("enabled", effectiveEnabled)
+                    put("autoGateEnabled", effectiveAutoGate)
+                    put("autoGateAuthId", nextAutoGateAuthId ?: JSONObject.NULL)
+                    put("autoGateSecretDigest", nextAutoGateSecretDigest ?: JSONObject.NULL)
                     put("model", cleanModel)
                     put("endpointId", endpointId)
+                    put("creditRepaymentPolicy", targetRepaymentPolicy.name)
                 }
                 writeBytesAtomicallyLocked(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
 
+                if (effectiveAutoGate && nextAutoGateAuthId != null && nextAutoGateSecretDigest != null) {
+                    writeBytesAtomicallyLocked(
+                        autoGateTokenFile,
+                        "$nextAutoGateAuthId|$nextAutoGateSecretDigest".toByteArray(Charsets.UTF_8)
+                    )
+                } else {
+                    deleteAutoGateTokenFileLocked()
+                }
+
                 if (effectiveEnabled) {
                     runtimeForceDisabled = false
+                    runtimeAutoGateForceDisabled = !effectiveAutoGate
+                    if (!shouldInvalidate && (autoGateChanged || prevMeta.autoGateAuthId != nextAutoGateAuthId)) {
+                        generation.incrementAndGet()
+                        shouldInvalidate = true
+                    }
                 } else {
                     runtimeForceDisabled = true
+                    runtimeAutoGateForceDisabled = true
                     if (!shouldInvalidate) {
                         generation.incrementAndGet()
                         shouldInvalidate = true
@@ -145,9 +278,11 @@ class SecureCloudAiStore internal constructor(
 
                 CloudAiSettings(
                     enabled = effectiveEnabled,
+                    autoGateEnabled = effectiveAutoGate,
                     model = cleanModel,
                     hasApiKey = hasSecret && endpointId == DeepSeekClassifierClient.ENDPOINT_ID,
-                    endpointId = endpointId
+                    endpointId = endpointId,
+                    creditRepaymentPolicy = targetRepaymentPolicy
                 )
             }
         } finally {
@@ -162,14 +297,20 @@ class SecureCloudAiStore internal constructor(
         try {
             return synchronized(lock) {
                 runtimeForceDisabled = true
+                runtimeAutoGateForceDisabled = true
+                deleteAutoGateTokenFileLocked()
                 generation.incrementAndGet()
                 val secretDeleteError = runCatching { deleteSecretFileLocked() }.exceptionOrNull()
                 val prev = readMetaLocked()
                 ensureStorageDirLocked()
                 val metaJson = JSONObject().apply {
                     put("enabled", false)
+                    put("autoGateEnabled", false)
+                    put("autoGateAuthId", JSONObject.NULL)
+                    put("autoGateSecretDigest", JSONObject.NULL)
                     put("model", prev.model)
                     put("endpointId", DeepSeekClassifierClient.ENDPOINT_ID)
+                    put("creditRepaymentPolicy", prev.creditRepaymentPolicy.name)
                 }
                 writeBytesAtomicallyLocked(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
                 if (secretDeleteError != null) {
@@ -178,9 +319,11 @@ class SecureCloudAiStore internal constructor(
                 }
                 CloudAiSettings(
                     enabled = false,
+                    autoGateEnabled = false,
                     model = prev.model,
                     hasApiKey = false,
-                    endpointId = DeepSeekClassifierClient.ENDPOINT_ID
+                    endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
+                    creditRepaymentPolicy = prev.creditRepaymentPolicy
                 )
             }
         } finally {
@@ -191,7 +334,7 @@ class SecureCloudAiStore internal constructor(
     /**
      * MUST be called BEFORE starting a ledger backup restore.
      * - Atomically sets the in-process fail-closed gate ([runtimeForceDisabled]), bumps generation,
-     *   and attempts to persist `enabled=false` under the SAME [lock].
+     *   and attempts to persist `enabled=false` + `autoGateEnabled=false` under the SAME [lock].
      * - Even if persisting throws [IOException], listeners are still notified after releasing [lock]
      *   to abort any in-flight HTTP call, the in-process fail-closed gate blocks subsequent requests
      *   under the new generation, and [IOException] propagates so the caller MUST abort restore.
@@ -201,13 +344,19 @@ class SecureCloudAiStore internal constructor(
         try {
             synchronized(lock) {
                 runtimeForceDisabled = true
+                runtimeAutoGateForceDisabled = true
+                deleteAutoGateTokenFileLocked()
                 generation.incrementAndGet()
                 val prev = readMetaLocked()
                 ensureStorageDirLocked()
                 val metaJson = JSONObject().apply {
                     put("enabled", false)
+                    put("autoGateEnabled", false)
+                    put("autoGateAuthId", JSONObject.NULL)
+                    put("autoGateSecretDigest", JSONObject.NULL)
                     put("model", prev.model)
                     put("endpointId", prev.endpointId)
+                    put("creditRepaymentPolicy", prev.creditRepaymentPolicy.name)
                 }
                 writeBytesAtomicallyLocked(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
             }
@@ -233,16 +382,24 @@ class SecureCloudAiStore internal constructor(
 
     private data class StoredMeta(
         val enabled: Boolean,
+        val autoGateEnabled: Boolean,
+        val autoGateAuthId: String?,
+        val autoGateSecretDigest: String?,
         val model: String,
-        val endpointId: String
+        val endpointId: String,
+        val creditRepaymentPolicy: CreditRepaymentPolicy
     )
 
     private fun readMetaLocked(): StoredMeta {
         if (!metaFile.exists()) {
             return StoredMeta(
                 enabled = false,
+                autoGateEnabled = false,
+                autoGateAuthId = null,
+                autoGateSecretDigest = null,
                 model = DeepSeekClassifierClient.DEFAULT_MODEL,
-                endpointId = DeepSeekClassifierClient.ENDPOINT_ID
+                endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
+                creditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE
             )
         }
         return runCatching {
@@ -255,16 +412,39 @@ class SecureCloudAiStore internal constructor(
             }
             val ep = obj.optString("endpointId", DeepSeekClassifierClient.ENDPOINT_ID).trim()
                 .ifBlank { DeepSeekClassifierClient.ENDPOINT_ID }
+            val policy = runCatching {
+                CreditRepaymentPolicy.valueOf(
+                    obj.optString("creditRepaymentPolicy", CreditRepaymentPolicy.RECORD_AS_EXPENSE.name)
+                )
+            }.getOrDefault(CreditRepaymentPolicy.RECORD_AS_EXPENSE)
+            val authId = if (obj.isNull("autoGateAuthId") || !obj.has("autoGateAuthId")) {
+                null
+            } else {
+                obj.optString("autoGateAuthId", "").trim().ifBlank { null }
+            }
+            val secretDigest = if (obj.isNull("autoGateSecretDigest") || !obj.has("autoGateSecretDigest")) {
+                null
+            } else {
+                obj.optString("autoGateSecretDigest", "").trim().ifBlank { null }
+            }
             StoredMeta(
                 enabled = obj.optBoolean("enabled", false),
+                autoGateEnabled = obj.optBoolean("autoGateEnabled", false),
+                autoGateAuthId = authId,
+                autoGateSecretDigest = secretDigest,
                 model = safeModel,
-                endpointId = ep
+                endpointId = ep,
+                creditRepaymentPolicy = policy
             )
         }.getOrElse {
             StoredMeta(
                 enabled = false,
+                autoGateEnabled = false,
+                autoGateAuthId = null,
+                autoGateSecretDigest = null,
                 model = DeepSeekClassifierClient.DEFAULT_MODEL,
-                endpointId = DeepSeekClassifierClient.ENDPOINT_ID
+                endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
+                creditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE
             )
         }
     }
@@ -308,6 +488,7 @@ class SecureCloudAiStore internal constructor(
         private const val IV_LENGTH_BYTES = 12
         private const val SECRET_FILE_NAME = "ww_cloud_ai_secret.bin"
         private const val META_FILE_NAME = "ww_cloud_ai_meta.json"
+        private const val AUTOGATE_TOKEN_FILE_NAME = "ww_cloud_ai_autogate.auth"
 
         fun createAndroid(context: Context): SecureCloudAiStore {
             val dir = File(context.noBackupFilesDir, "cloud_ai")

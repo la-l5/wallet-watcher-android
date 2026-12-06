@@ -140,6 +140,7 @@ class MainActivity : AppCompatActivity() {
     private val aiClassifyCoordinator = com.walletwatcher.app.core.AiClassifyRequestCoordinator()
     private val ocrBatchBusy = AtomicBoolean(false)
     private val externalBillIntakeBusy = AtomicBoolean(false)
+    private val restoreInProgress = AtomicBoolean(false)
 
     private fun dispatchDetachedAiCancel(detached: com.walletwatcher.app.core.AiClassifyRequestCoordinator.DetachedCancel?) {
         if (detached == null) return
@@ -201,6 +202,11 @@ class MainActivity : AppCompatActivity() {
             title = "输入备份密码以恢复账本",
             hint = "原账本在校验全部通过前不会被修改"
         ) { pwd ->
+            if (!restoreInProgress.compareAndSet(false, true)) {
+                pwd.fill('\u0000')
+                Toast.makeText(this@MainActivity, "正在恢复账本，请等待完成后再试", Toast.LENGTH_SHORT).show()
+                return@promptPasswordDialog
+            }
             screenScope.launch {
                 try {
                     val bytes = contentResolver.openInputStream(uri)?.use {
@@ -237,6 +243,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 } finally {
                     pwd.fill('\u0000')
+                    restoreInProgress.set(false)
                 }
             }
         }
@@ -661,11 +668,25 @@ class MainActivity : AppCompatActivity() {
                     }
                     .let { if (it.isBlank()) "" else " · $it" }
 
-                tvSubStats.text = "总支出 ${MoneyMath.formatUnsignedMinor(cny?.grossExpenseMinor ?: 0L)} · " +
+                val dedupNote = if ((cny?.suspectDuplicateExpenseMinor ?: 0L) > 0L) {
+                    " · 去疑预估净支出 ${MoneyMath.formatUnsignedMinor(cny!!.estimatedDedupedNetMinor)}" +
+                        "（待核对疑似重复差额 ${MoneyMath.formatUnsignedMinor(cny.suspectDuplicateExpenseMinor)}）"
+                } else {
+                    ""
+                }
+                val queueNote = when {
+                    summary.offlineQueueCount > 0 && summary.pausedQueueCount > 0 ->
+                        "待审队列 ${summary.offlineQueueCount}（${summary.pausedQueueCount} 暂停，点设置可本地入账）"
+                    summary.offlineQueueCount > 0 ->
+                        "待AI审核队列 ${summary.offlineQueueCount}"
+                    else -> "队列 0"
+                }
+
+                tvSubStats.text = "总支出 ${MoneyMath.formatUnsignedMinor(cny?.grossExpenseMinor ?: 0L)}$dedupNote · " +
                     "退款 ${MoneyMath.formatUnsignedMinor(cny?.totalRefundMinor ?: 0L)} · " +
                     "AA/报销 ${MoneyMath.formatUnsignedMinor(cny?.totalOffsetMinor ?: 0L)} · " +
                     "待核对 ${summary.needsReviewCount} · 内部互转 ${summary.internalTransferCount} · " +
-                    "广告/忽略 ${summary.otherIgnoredCount} · 队列 ${summary.offlineQueueCount} · ${dbKb}KB$foreignNote"
+                    "广告/忽略 ${summary.otherIgnoredCount} · $queueNote · ${dbKb}KB$foreignNote"
 
                 tabLedger.text = "主账本(${summary.recordedCount})"
                 tabIgnored.text = "内部/忽略(${summary.ignoredCount})"
@@ -2743,10 +2764,13 @@ class MainActivity : AppCompatActivity() {
         val etCardTails = view.findViewById<EditText>(R.id.etCardTails)
         val etBrokers = view.findViewById<EditText>(R.id.etBrokers)
         val cbUseRealApi = view.findViewById<CheckBox>(R.id.cbUseRealApi)
+        val cbAutoAiGatekeeper = view.findViewById<CheckBox>(R.id.cbAutoAiGatekeeper)
+        val cbCreditRepaymentAsExpense = view.findViewById<CheckBox>(R.id.cbCreditRepaymentAsExpense)
         val tvCloudAiStatus = view.findViewById<TextView>(R.id.tvCloudAiStatus)
         val etModel = view.findViewById<EditText>(R.id.etModel)
         val etApiKey = view.findViewById<EditText>(R.id.etApiKey)
         val btnClearCloudAiKey = view.findViewById<Button>(R.id.btnClearCloudAiKey)
+        val btnCommitPendingQueueLocal = view.findViewById<Button>(R.id.btnCommitPendingQueueLocal)
         val btnImportOfficialBill = view.findViewById<Button>(R.id.btnImportOfficialBill)
         val btnExportCsv = view.findViewById<Button>(R.id.btnExportCsv)
         val btnExportBackup = view.findViewById<Button>(R.id.btnExportBackup)
@@ -2766,11 +2790,14 @@ class MainActivity : AppCompatActivity() {
 
         val cloudSettings = app.cloudAiStore.loadSettings()
         cbUseRealApi.isChecked = cloudSettings.enabled
+        cbAutoAiGatekeeper.isChecked = cloudSettings.autoGateEnabled
+        cbCreditRepaymentAsExpense.isChecked = cloudSettings.creditRepaymentPolicy == com.walletwatcher.app.core.CreditRepaymentPolicy.RECORD_AS_EXPENSE
         etModel.setText(cloudSettings.model)
         etApiKey.setText("")
         fun renderCloudStatus(s: com.walletwatcher.app.core.CloudAiSettings) {
             tvCloudAiStatus.text = when {
-                s.enabled && s.hasApiKey -> "状态：已启用（已加密保存 API Key · 模型 ${s.model}）"
+                s.enabled && s.autoGateEnabled && s.hasApiKey -> "状态：已启用 DeepSeek（含每笔入账前 AI 审单 · 模型 ${s.model}）"
+                s.enabled && s.hasApiKey -> "状态：已启用 DeepSeek（仅手动单笔分类 · 模型 ${s.model}）"
                 s.hasApiKey -> "状态：已关闭（已加密保存 API Key，当前纯离线）"
                 else -> "状态：未配置 API Key（纯离线）"
             }
@@ -2785,6 +2812,7 @@ class MainActivity : AppCompatActivity() {
                     if (isFinishing || isDestroyed) return@withContext
                     btnClearCloudAiKey.isEnabled = true
                     cbUseRealApi.isChecked = actualSettings.enabled
+                    cbAutoAiGatekeeper.isChecked = actualSettings.autoGateEnabled
                     etApiKey.setText("")
                     renderCloudStatus(actualSettings)
                     if (clearResult.isSuccess) {
@@ -2803,6 +2831,22 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        btnCommitPendingQueueLocal.setOnClickListener {
+            btnCommitPendingQueueLocal.isEnabled = false
+            screenScope.launch(Dispatchers.IO) {
+                val committed = runCatching { app.engine.commitPendingQueueLocally() }.getOrDefault(0)
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed) return@withContext
+                    btnCommitPendingQueueLocal.isEnabled = true
+                    val msg = if (committed > 0) {
+                        "已将 $committed 笔待审队列记录改用本地引擎入账"
+                    } else {
+                        "当前没有待处理的离线/待审队列记录"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
 
         val dialog = AlertDialog.Builder(this)
             .setTitle("档案、备份与更新")
@@ -2816,6 +2860,12 @@ class MainActivity : AppCompatActivity() {
                     brokers = splitCsv(etBrokers.text.toString()).ifEmpty { UserProfile().brokers }
                 )
                 val wantCloudEnabled = cbUseRealApi.isChecked
+                val wantAutoGate = cbAutoAiGatekeeper.isChecked
+                val wantRepaymentPolicy = if (cbCreditRepaymentAsExpense.isChecked) {
+                    com.walletwatcher.app.core.CreditRepaymentPolicy.RECORD_AS_EXPENSE
+                } else {
+                    com.walletwatcher.app.core.CreditRepaymentPolicy.IGNORE_AS_INTERNAL
+                }
                 val modelInput = etModel.text.toString().trim().ifBlank { DeepSeekClassifierClient.DEFAULT_MODEL }
                 val apiKeyRaw = etApiKey.text.toString()
                 val newKeyParam: String? = if (apiKeyRaw.isBlank()) null else apiKeyRaw.trim()
@@ -2831,7 +2881,9 @@ class MainActivity : AppCompatActivity() {
                             app.cloudAiStore.saveSettings(
                                 enabled = wantCloudEnabled,
                                 model = modelInput,
-                                newApiKey = newKeyParam
+                                newApiKey = newKeyParam,
+                                autoGateEnabled = wantAutoGate,
+                                creditRepaymentPolicy = wantRepaymentPolicy
                             )
                         }
                     } else {
@@ -2845,10 +2897,11 @@ class MainActivity : AppCompatActivity() {
                         val savedCloud = savedCloudResult?.getOrNull()
                         val cloudHint = when {
                             !modelValid -> "（本地档案已保存，DeepSeek 模型名不合法未修改）"
-                            savedCloudResult != null && savedCloudResult.isFailure -> "（本地档案已保存，DeepSeek 配置写入失败）"
+                            savedCloudResult != null && savedCloudResult.isFailure -> "（本地档案已保存，DeepSeek 配置写盘失败，仅本次运行已暂停自动审单，请重试确认关闭）"
                             savedCloud == null -> "（本地档案已保存）"
+                            savedCloud.enabled && savedCloud.autoGateEnabled -> "（已启用 DeepSeek 单笔分类与入账前 AI 审单）"
                             savedCloud.enabled -> "（已启用 DeepSeek 单笔分类，自动记账保持纯离线）"
-                            wantCloudEnabled && !savedCloud.hasApiKey -> "（未填 API Key，DeepSeek 保持关闭）"
+                            (wantCloudEnabled || wantAutoGate) && !savedCloud.hasApiKey -> "（未填 API Key，DeepSeek 保持关闭）"
                             else -> "（纯离线本地解析）"
                         }
                         Toast.makeText(

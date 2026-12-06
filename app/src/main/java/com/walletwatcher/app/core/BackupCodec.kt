@@ -275,7 +275,7 @@ object BackupCodec {
                 }
             })
             put("pendingQueue", JSONArray().apply {
-                for (q in snapshot.pendingQueue) put(offlineItemToJson(q))
+                for (q in snapshot.pendingQueue) put(offlineItemToJson(q, stripCloudAuth = true))
             })
             put("currencyChecks", JSONArray().apply {
                 for (c in checks) {
@@ -384,7 +384,7 @@ object BackupCodec {
         val queueArr = root.optJSONArray("pendingQueue") ?: JSONArray()
         val pendingQueue = ArrayList<OfflineQueueItem>(queueArr.length())
         for (i in 0 until queueArr.length()) {
-            pendingQueue.add(offlineItemFromJson(queueArr.getJSONObject(i)))
+            pendingQueue.add(offlineItemFromJson(queueArr.getJSONObject(i), forceStripCloudAuth = true))
         }
 
         val checksArr = root.getJSONArray("currencyChecks")
@@ -536,12 +536,20 @@ object BackupCodec {
         channelLabel = obj.optString("channelLabel", "")
     )
 
-    internal fun offlineItemToJson(item: OfflineQueueItem): JSONObject {
+    internal fun offlineItemToJson(item: OfflineQueueItem, stripCloudAuth: Boolean = false): JSONObject {
         val p = item.payload
         return JSONObject().apply {
             put("queueId", item.queueId)
             put("enqueuedAtMs", item.enqueuedAtMs)
             put("failures", item.failures)
+            if (!stripCloudAuth && !item.autoGateAuthId.isNullOrBlank()) {
+                put("autoGateAuthId", item.autoGateAuthId)
+            } else {
+                put("autoGateAuthId", JSONObject.NULL)
+            }
+            put("nextRetryAtMs", if (stripCloudAuth) 0L else item.nextRetryAtMs)
+            put("lastErrorCode", if (stripCloudAuth) "" else item.lastErrorCode)
+            put("pausedByAuth", if (stripCloudAuth) false else item.pausedByAuth)
             put("groupId", p.groupId)
             put("createdAtMs", p.createdAtMs)
             put("observedAtMs", p.observedAtMs)
@@ -570,7 +578,7 @@ object BackupCodec {
         }
     }
 
-    internal fun offlineItemFromJson(obj: JSONObject): OfflineQueueItem {
+    internal fun offlineItemFromJson(obj: JSONObject, forceStripCloudAuth: Boolean = false): OfflineQueueItem {
         val scale = obj.optInt("scale", 2).coerceIn(0, 6)
         val amountMinor = when {
             !obj.isNull("amountMinor") -> obj.getLong("amountMinor")
@@ -611,11 +619,20 @@ object BackupCodec {
             merchantHintOverride = if (obj.isNull("merchantHintOverride")) null else obj.optString("merchantHintOverride").ifBlank { null },
             localItemHint = if (obj.isNull("localItemHint")) null else obj.optString("localItemHint").ifBlank { null }
         )
+        val authId = if (forceStripCloudAuth || obj.isNull("autoGateAuthId") || !obj.has("autoGateAuthId")) {
+            null
+        } else {
+            obj.optString("autoGateAuthId", "").trim().ifBlank { null }
+        }
         return OfflineQueueItem(
             queueId = obj.getString("queueId"),
             enqueuedAtMs = obj.getLong("enqueuedAtMs"),
             payload = payload,
-            failures = obj.optInt("failures", 0)
+            failures = obj.optInt("failures", 0),
+            autoGateAuthId = authId,
+            nextRetryAtMs = if (forceStripCloudAuth) 0L else obj.optLong("nextRetryAtMs", 0L),
+            lastErrorCode = if (forceStripCloudAuth) "" else obj.optString("lastErrorCode", ""),
+            pausedByAuth = if (forceStripCloudAuth) false else obj.optBoolean("pausedByAuth", false)
         )
     }
 

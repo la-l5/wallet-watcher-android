@@ -27,8 +27,19 @@ class LedgerEngine(
     var dedupWindowMs: Long = 10_000L,
     var mirrorWindowMs: Long = 180_000L,
     private val nowProvider: () -> Long = { System.currentTimeMillis() },
-    private val parse: (AiConfig, UserProfile, MergedPayload) -> AiParseResult = AiClient::parse,
-    private val forceLocalOnly: Boolean = false
+    private val parse: ((AiConfig, UserProfile, MergedPayload) -> AiParseResult)? = null,
+    private val forceLocalOnly: Boolean = false,
+    private val creditRepaymentPolicyProvider: () -> CreditRepaymentPolicy = { CreditRepaymentPolicy.IGNORE_AS_INTERNAL },
+    private val cloudAiStore: SecureCloudAiStore? = null,
+    private val gatekeeperEvaluator: (
+        SecureCloudAiStore,
+        String,
+        GatekeeperOutboundProjection,
+        TxDirection,
+        UserProfile,
+        () -> Boolean,
+        ((() -> Unit) -> Unit)?
+    ) -> GatekeeperResult = DeepSeekGatekeeperClient::evaluateForQueue
 ) {
     private sealed class DeferredEvent {
         data class Notif(val raw: RawNotification) : DeferredEvent()
@@ -49,15 +60,43 @@ class LedgerEngine(
         val normContent: String
     )
 
-    // Strict lock hierarchy: replayLock -> finalizeLock -> bufferLock
+    private class QueueLease(val queueId: String) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val abortRef = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+
+        fun registerAbort(fn: () -> Unit) {
+            abortRef.set(fn)
+            if (cancelled.get()) {
+                abortRef.getAndSet(null)?.let { runCatching { it() } }
+            }
+        }
+
+        fun cancelAndAbort() {
+            cancelled.set(true)
+            abortRef.getAndSet(null)?.let { runCatching { it() } }
+        }
+    }
+
+    // Strict lock hierarchy: restoreBarrierLock -> replayLock -> finalizeLock -> bufferLock
+    private val restoreBarrierLock = Any()
     private val replayLock = Any()
     private val finalizeLock = Any()
     private val bufferLock = Any()
+    private val ledgerEpoch = java.util.concurrent.atomic.AtomicLong(1L)
+    private val activeQueueLeases = java.util.concurrent.ConcurrentHashMap<String, QueueLease>()
     private val buffers = LinkedHashMap<String, BufferedGroup>()
     private val delivered = LinkedHashMap<Pair<String, String>, Pair<Long, Pair<String, String>>>()
     private val smsExactDedupCache = LinkedHashMap<SmsExactDedupKey, Long>()
     private val deferredDuringRestore = mutableListOf<DeferredEvent>()
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
+
+    fun currentLedgerEpoch(): Long = ledgerEpoch.get()
+
+    fun abortAllQueueGatekeeperCalls() {
+        for (lease in activeQueueLeases.values.toList()) {
+            lease.cancelAndAbort()
+        }
+    }
 
     @Volatile
     private var restoring: Boolean = false
@@ -111,30 +150,59 @@ class LedgerEngine(
         val pendingAfterRestore: List<DeferredEvent>
         var result: T? = null
         var failure: Throwable? = null
-        synchronized(replayLock) {
+        // Serialize concurrent restores from gate-close through lock-free abort, DB swap, and gate-reopen
+        // under dedicated top-level restoreBarrierLock (never acquired by queue commits or ingestion).
+        synchronized(restoreBarrierLock) {
+            // 1. Atomically close the restore gate and advance ledgerEpoch under finalizeLock -> bufferLock
+            //    so no concurrent queue snapshot can observe the new epoch with pre-restore items.
             synchronized(finalizeLock) {
                 synchronized(bufferLock) {
                     restoring = true
                 }
-                try {
-                    result = block()
-                    synchronized(bufferLock) {
-                        buffers.clear()
-                        delivered.clear()
-                        smsExactDedupCache.clear()
+                ledgerEpoch.incrementAndGet()
+            }
+            var capturedDeferred: List<DeferredEvent> = emptyList()
+            try {
+                // 2. Abort all in-flight queue gatekeeper HTTP calls OUTSIDE queue locks while restoring remains true.
+                abortAllQueueGatekeeperCalls()
+                // 3. Execute restore and buffer cleanup under strict lock hierarchy (replayLock -> finalizeLock -> bufferLock).
+                synchronized(replayLock) {
+                    synchronized(finalizeLock) {
+                        try {
+                            result = block()
+                            synchronized(bufferLock) {
+                                buffers.clear()
+                                delivered.clear()
+                                smsExactDedupCache.clear()
+                            }
+                            profile = store.loadProfile()
+                            aiConfig = effectiveAiConfig(store.loadAiConfig())
+                            // Advance epoch once more after restore settles before reopening the gate
+                            ledgerEpoch.incrementAndGet()
+                        } catch (t: Throwable) {
+                            failure = t
+                        } finally {
+                            synchronized(bufferLock) {
+                                restoring = false
+                                capturedDeferred = deferredDuringRestore.toList()
+                                deferredDuringRestore.clear()
+                            }
+                        }
                     }
-                    profile = store.loadProfile()
-                    aiConfig = effectiveAiConfig(store.loadAiConfig())
-                } catch (t: Throwable) {
-                    failure = t
-                } finally {
+                }
+            } finally {
+                // Safety net if abortAllQueueGatekeeperCalls() ever threw unexpectedly before entering inner finally
+                synchronized(finalizeLock) {
                     synchronized(bufferLock) {
-                        restoring = false
-                        pendingAfterRestore = deferredDuringRestore.toList()
-                        deferredDuringRestore.clear()
+                        if (restoring) {
+                            restoring = false
+                            capturedDeferred = deferredDuringRestore.toList()
+                            deferredDuringRestore.clear()
+                        }
                     }
                 }
             }
+            pendingAfterRestore = capturedDeferred
         }
         var failedReplays = 0
         var lastReplayError: String? = null
@@ -806,70 +874,195 @@ class LedgerEngine(
 
     fun activeBufferCount(): Int = synchronized(bufferLock) { buffers.size }
 
-    fun flushExpired(forceAll: Boolean = false, nowMs: Long = nowProvider()): List<Transaction> = synchronized(replayLock) {
-        if (restoring) return emptyList()
-        val ready = mutableListOf<BufferedGroup>()
-        synchronized(bufferLock) {
-            val it = buffers.entries.iterator()
-            while (it.hasNext()) {
-                val g = it.next().value
-                if (forceAll || nowMs >= g.expiresAtMs) {
-                    ready.add(g)
-                    it.remove()
+    fun flushExpired(forceAll: Boolean = false, nowMs: Long = nowProvider()): List<Transaction> {
+        var shouldTriggerAsyncReplay = false
+        val created = synchronized(replayLock) {
+            if (restoring) return emptyList()
+            val ready = mutableListOf<BufferedGroup>()
+            synchronized(bufferLock) {
+                val it = buffers.entries.iterator()
+                while (it.hasNext()) {
+                    val g = it.next().value
+                    if (forceAll || nowMs >= g.expiresAtMs) {
+                        ready.add(g)
+                        it.remove()
+                    }
                 }
             }
-        }
-        if (ready.isEmpty()) return emptyList()
+            if (ready.isEmpty()) return emptyList()
 
-        val created = mutableListOf<Transaction>()
-        for (group in ready) {
-            val result = processGroup(group)
-            if (result != null) {
-                created.addAll(result)
-                store.removeOfflineItem(group.groupId)
+            val out = mutableListOf<Transaction>()
+            for (group in ready) {
+                val result = processGroup(group)
+                if (result != null) {
+                    out.addAll(result)
+                    store.removeOfflineItem(group.groupId)
+                } else {
+                    shouldTriggerAsyncReplay = true
+                }
             }
+            notifyChanged()
+            out
         }
-        notifyChanged()
-        created
+        if (shouldTriggerAsyncReplay && !restoring && cloudAiStore?.currentAutoGateAuthId() != null && isNetworkAvailable()) {
+            replayOfflineQueue()
+        }
+        return created
     }
 
-    fun clearAllData() = synchronized(replayLock) {
-        synchronized(bufferLock) {
-            buffers.clear()
-            delivered.clear()
-            smsExactDedupCache.clear()
-            store.clearLedgerAndLogs()
+    fun clearAllData() {
+        ledgerEpoch.incrementAndGet()
+        abortAllQueueGatekeeperCalls()
+        synchronized(replayLock) {
+            synchronized(bufferLock) {
+                buffers.clear()
+                delivered.clear()
+                smsExactDedupCache.clear()
+                store.clearLedgerAndLogs()
+            }
+            notifyChanged()
         }
-        notifyChanged()
     }
 
-    fun replayOfflineQueue(): Int = synchronized(replayLock) {
-        if (restoring) return 0
-        if (aiConfig.isRealApiEnabled && !isNetworkAvailable()) return 0
-        val queued = store.listOfflineQueue()
+    /**
+     * Atomically captures the current ledgerEpoch together with the non-buffered pending queue
+     * under [finalizeLock] (the same synchronization boundary used by [withRestoreBarrier]).
+     */
+    private fun snapshotNonBufferedQueueWithEpoch(): Pair<Long, List<OfflineQueueItem>> = synchronized(finalizeLock) {
+        if (restoring) return@synchronized ledgerEpoch.get() to emptyList()
+        val epoch = ledgerEpoch.get()
+        val items = synchronized(bufferLock) {
+            store.listOfflineQueue().filter { it.queueId !in buffers }
+        }
+        epoch to items
+    }
+
+    private fun queueItemMatchesSnapshot(existing: OfflineQueueItem, snapshot: OfflineQueueItem): Boolean {
+        return existing.queueId == snapshot.queueId &&
+            existing.enqueuedAtMs == snapshot.enqueuedAtMs &&
+            existing.autoGateAuthId == snapshot.autoGateAuthId &&
+            existing.payload.groupId == snapshot.payload.groupId &&
+            existing.payload.createdAtMs == snapshot.payload.createdAtMs &&
+            existing.payload.amountMinor == snapshot.payload.amountMinor &&
+            existing.payload.sanitizedText == snapshot.payload.sanitizedText
+    }
+
+    /**
+     * Updates a queue item's retry/pause metadata ONLY inside [finalizeLock] when epoch, lease ownership,
+     * and exact queue-item identity (not just queueId) all still hold.
+     */
+    private fun updateQueueItemStatusIfOwned(
+        expectedSnapshot: OfflineQueueItem,
+        updated: OfflineQueueItem,
+        startEpoch: Long,
+        lease: QueueLease
+    ): Boolean = synchronized(finalizeLock) {
+        if (ledgerEpoch.get() != startEpoch || restoring || lease.cancelled.get()) return@synchronized false
+        if (activeQueueLeases[expectedSnapshot.queueId] !== lease) return@synchronized false
+        val current = store.listOfflineQueue().firstOrNull { it.queueId == expectedSnapshot.queueId }
+            ?: return@synchronized false
+        if (!queueItemMatchesSnapshot(current, expectedSnapshot)) return@synchronized false
+        store.enqueueOffline(updated)
+        true
+    }
+
+    /**
+     * Replays persisted offline queue items WITHOUT holding engine locks during network I/O.
+     * - Queue snapshot and [ledgerEpoch] are captured atomically under [finalizeLock].
+     * - Per-item [QueueLease] guarantees single-flight exclusion between replay, restore, and manual local fallback.
+     * - Items with [OfflineQueueItem.autoGateAuthId] == null (legacy or restored items) NEVER auto-transmit.
+     * - Items eligible for AI gatekeeping verify persisted non-reusable authId + ledgerEpoch + lease ownership +
+     *   item existence both before HTTP send and inside the atomic commit/status-update boundary.
+     */
+    fun replayOfflineQueue(): Int {
+        val (startEpoch, queued) = snapshotNonBufferedQueueWithEpoch()
+        if (queued.isEmpty()) return 0
+
         var replayed = 0
         try {
             for (item in queued) {
-                if (synchronized(bufferLock) { item.queueId in buffers }) continue
+                if (restoring || ledgerEpoch.get() != startEpoch) break
+                val lease = QueueLease(item.queueId)
+                if (activeQueueLeases.putIfAbsent(item.queueId, lease) != null) continue
                 try {
-                    if (!isGroupAlreadyCommitted(item.queueId, item.payload)) {
-                        finalizePayload(item.payload)
+                    if (ledgerEpoch.get() != startEpoch || restoring) break
+                    val expectedAuthId = item.autoGateAuthId
+                    if (expectedAuthId != null) {
+                        val aiStore = cloudAiStore
+                        if (item.pausedByAuth) continue
+                        val currentAuthId = aiStore?.currentAutoGateAuthId()
+                        if (aiStore == null || currentAuthId == null || currentAuthId != expectedAuthId) {
+                            if (updateQueueItemStatusIfOwned(
+                                    expectedSnapshot = item,
+                                    updated = item.copy(pausedByAuth = true, lastErrorCode = "AUTH_PAUSED"),
+                                    startEpoch = startEpoch,
+                                    lease = lease
+                                )
+                            ) {
+                                notifyChanged()
+                            }
+                            continue
+                        }
+                        val nowMs = nowProvider()
+                        if (nowMs < item.nextRetryAtMs) continue
+                        if (!isNetworkAvailable()) {
+                            if (item.lastErrorCode != "OFFLINE" &&
+                                updateQueueItemStatusIfOwned(
+                                    expectedSnapshot = item,
+                                    updated = item.copy(lastErrorCode = "OFFLINE"),
+                                    startEpoch = startEpoch,
+                                    lease = lease
+                                )
+                            ) {
+                                notifyChanged()
+                            }
+                            continue
+                        }
+                        if (processAutoGateQueueItem(item, aiStore, expectedAuthId, startEpoch, lease)) {
+                            replayed++
+                        }
+                    } else {
+                        // Legacy or backup-restored queue item: NEVER auto-transmit under newly enabled cloud gate
+                        if (aiConfig.isRealApiEnabled && !isNetworkAvailable()) continue
+                        try {
+                            if (commitQueueItemLocallyAtomic(item, startEpoch, lease, forceLocal = false)) {
+                                replayed++
+                            }
+                        } catch (_: java.io.IOException) {
+                            if (item.failures < 2) {
+                                updateQueueItemStatusIfOwned(
+                                    expectedSnapshot = item,
+                                    updated = item.copy(failures = item.failures + 1),
+                                    startEpoch = startEpoch,
+                                    lease = lease
+                                )
+                                break
+                            }
+                            val local = AiClient.parseMock(profile, item.payload, creditRepaymentPolicyProvider()).copy(
+                                needsReview = true,
+                                aiModeUsed = "retry_limit",
+                                reasoning = "网络补发连续失败，已转本地待核对"
+                            )
+                            val committedFallback = synchronized(finalizeLock) {
+                                if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring) return@synchronized false
+                                if (activeQueueLeases[item.queueId] !== lease) return@synchronized false
+                                store.runInTransaction {
+                                    if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring) return@runInTransaction false
+                                    val current = store.listOfflineQueue().firstOrNull { it.queueId == item.queueId }
+                                        ?: return@runInTransaction false
+                                    if (!queueItemMatchesSnapshot(current, item)) return@runInTransaction false
+                                    if (!isGroupAlreadyCommitted(item.queueId, item.payload)) {
+                                        commitParsedTransactions(item.payload, local)
+                                    }
+                                    store.removeOfflineItem(item.queueId)
+                                    true
+                                }
+                            }
+                            if (committedFallback) replayed++
+                        }
                     }
-                    store.removeOfflineItem(item.queueId)
-                    replayed++
-                } catch (e: java.io.IOException) {
-                    if (item.failures < 2) {
-                        store.enqueueOffline(item.copy(failures = item.failures + 1))
-                        break
-                    }
-                    val local = AiClient.parseMock(profile, item.payload).copy(
-                        needsReview = true,
-                        aiModeUsed = "retry_limit",
-                        reasoning = "网络补发连续失败，已转本地待核对"
-                    )
-                    synchronized(finalizeLock) { commitParsedTransactions(item.payload, local) }
-                    store.removeOfflineItem(item.queueId)
-                    replayed++
+                } finally {
+                    activeQueueLeases.remove(item.queueId, lease)
                 }
             }
         } finally {
@@ -878,7 +1071,246 @@ class LedgerEngine(
                 notifyChanged()
             }
         }
-        replayed
+        return replayed
+    }
+
+    /**
+     * Explicit user fallback: atomically snapshots queue + ledgerEpoch BEFORE preempting any in-flight
+     * AI gatekeeper HTTP call, then commits each queued item locally only if epoch, lease ownership,
+     * and queue-item existence still hold inside [finalizeLock].
+     */
+    fun commitPendingQueueLocally(): Int {
+        val (startEpoch, queued) = snapshotNonBufferedQueueWithEpoch()
+        if (queued.isEmpty()) return 0
+
+        var committed = 0
+        for (item in queued) {
+            if (restoring || ledgerEpoch.get() != startEpoch) break
+            val localLease = QueueLease(item.queueId)
+            // Preempt and abort any concurrent AI gatekeeper lease for this queueId
+            activeQueueLeases.put(item.queueId, localLease)?.cancelAndAbort()
+            try {
+                if (commitQueueItemLocallyAtomic(item, startEpoch, localLease, forceLocal = true)) {
+                    committed++
+                }
+            } finally {
+                activeQueueLeases.remove(item.queueId, localLease)
+            }
+        }
+        if (committed > 0) {
+            store.addLog("OFFLINE_REPLAY", "用户手动触发本地兜底，已将 $committed 笔待审队列记录转本地入账")
+            notifyChanged()
+        }
+        return committed
+    }
+
+    private fun processAutoGateQueueItem(
+        item: OfflineQueueItem,
+        aiStore: SecureCloudAiStore,
+        expectedAuthId: String,
+        startEpoch: Long,
+        lease: QueueLease
+    ): Boolean {
+        val localParse = runLocalParse(item.payload)
+        val candidates = collectGatekeeperCandidates(item.payload, localParse)
+        val primaryRole = item.payload.sources.firstOrNull()?.let {
+            classifyChannelRole(it.appPackage, it.appName, it.sourceType).name
+        } ?: "OTHER"
+
+        val projResult = DeepSeekGatekeeperClient.buildOutboundProjection(
+            channelRole = primaryRole,
+            localMerchant = localParse.merchant,
+            sanitizedTextForHints = item.payload.sanitizedText,
+            direction = localParse.direction,
+            profile = profile,
+            candidateInputs = candidates
+        )
+
+        val decision: GatekeeperDecision? = when (projResult) {
+            is GatekeeperProjectionResult.NotProjectable -> null
+            is GatekeeperProjectionResult.Ready -> {
+                val res = gatekeeperEvaluator(
+                    aiStore,
+                    expectedAuthId,
+                    projResult.projection,
+                    localParse.direction,
+                    profile,
+                    { lease.cancelled.get() || ledgerEpoch.get() != startEpoch || restoring || activeQueueLeases[item.queueId] !== lease },
+                    { abortFn -> lease.registerAbort(abortFn) }
+                )
+                when (res) {
+                    is GatekeeperResult.Success -> res.decision
+                    is GatekeeperResult.RetryableFailure -> {
+                        val backoffMs = res.retryAfterMs
+                            ?: (15_000L shl item.failures.coerceAtMost(4)).coerceAtMost(DeepSeekGatekeeperClient.MAX_RETRY_AFTER_MS)
+                        if (updateQueueItemStatusIfOwned(
+                                expectedSnapshot = item,
+                                updated = item.copy(
+                                    failures = item.failures + 1,
+                                    nextRetryAtMs = nowProvider() + backoffMs,
+                                    lastErrorCode = res.errorCode
+                                ),
+                                startEpoch = startEpoch,
+                                lease = lease
+                            )
+                        ) {
+                            notifyChanged()
+                        }
+                        return false
+                    }
+                    is GatekeeperResult.AuthPausedFailure -> {
+                        if (updateQueueItemStatusIfOwned(
+                                expectedSnapshot = item,
+                                updated = item.copy(
+                                    pausedByAuth = true,
+                                    lastErrorCode = res.errorCode
+                                ),
+                                startEpoch = startEpoch,
+                                lease = lease
+                            )
+                        ) {
+                            store.addLog("AI_GATE_PAUSED", "AI 审单授权异常(${res.errorCode})，已暂停自动重试，可检查 Key 或改用本地入账")
+                            notifyChanged()
+                        }
+                        return false
+                    }
+                    is GatekeeperResult.LocalFallback -> {
+                        if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring || activeQueueLeases[item.queueId] !== lease) {
+                            return false
+                        }
+                        null
+                    }
+                }
+            }
+        }
+
+        // Re-verify epoch, lease ownership, exact queue-item identity, and persisted authId inside atomic commit
+        return synchronized(finalizeLock) {
+            if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring) return@synchronized false
+            if (activeQueueLeases[item.queueId] !== lease) return@synchronized false
+            if (decision != null && aiStore.currentAutoGateAuthId() != expectedAuthId) return@synchronized false
+            store.runInTransaction {
+                if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring) return@runInTransaction false
+                if (activeQueueLeases[item.queueId] !== lease) return@runInTransaction false
+                val current = store.listOfflineQueue().firstOrNull { it.queueId == item.queueId }
+                    ?: return@runInTransaction false
+                if (!queueItemMatchesSnapshot(current, item)) return@runInTransaction false
+                if (!isGroupAlreadyCommitted(item.queueId, item.payload)) {
+                    val enriched = applyGatekeeperDecisionSafely(localParse, decision)
+                    commitParsedTransactions(item.payload, enriched, aiGateSuggestedTargetTxId = decision?.takeIf {
+                        it.action == GatekeeperAction.SUGGEST_MERGE
+                    }?.suggestedTargetTxId)
+                }
+                store.removeOfflineItem(item.queueId)
+                true
+            }
+        }
+    }
+
+    private fun commitQueueItemLocallyAtomic(
+        item: OfflineQueueItem,
+        startEpoch: Long,
+        lease: QueueLease,
+        forceLocal: Boolean
+    ): Boolean {
+        val parsed = if (forceLocal) {
+            AiClient.parseMock(profile, item.payload, creditRepaymentPolicyProvider())
+        } else {
+            runLocalParse(item.payload)
+        }
+        return synchronized(finalizeLock) {
+            if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring) return@synchronized false
+            if (activeQueueLeases[item.queueId] !== lease) return@synchronized false
+            store.runInTransaction {
+                if (ledgerEpoch.get() != startEpoch || lease.cancelled.get() || restoring) return@runInTransaction false
+                if (activeQueueLeases[item.queueId] !== lease) return@runInTransaction false
+                val current = store.listOfflineQueue().firstOrNull { it.queueId == item.queueId }
+                    ?: return@runInTransaction false
+                if (!queueItemMatchesSnapshot(current, item)) return@runInTransaction false
+                if (!isGroupAlreadyCommitted(item.queueId, item.payload)) {
+                    commitParsedTransactions(item.payload, parsed)
+                }
+                store.removeOfflineItem(item.queueId)
+                true
+            }
+        }
+    }
+
+    private fun runLocalParse(payload: MergedPayload): AiParseResult {
+        val cfg = effectiveAiConfig(aiConfig)
+        val customParser = parse
+        if (customParser != null) {
+            return customParser(cfg, profile, payload)
+        }
+        return if (cfg.mode == AiConfig.MODE_LOCAL) {
+            AiClient.parseMock(profile, payload, creditRepaymentPolicy = creditRepaymentPolicyProvider())
+        } else {
+            AiClient.parse(cfg, profile, payload)
+        }
+    }
+
+    private fun collectGatekeeperCandidates(
+        payload: MergedPayload,
+        localParse: AiParseResult
+    ): List<Pair<Transaction, Long>> {
+        if (localParse.amountMinor <= 0L) return emptyList()
+        if (localParse.direction != TxDirection.EXPENSE &&
+            localParse.direction != TxDirection.INCOME &&
+            localParse.direction != TxDirection.REFUND
+        ) return emptyList()
+
+        val recent = store.findBackfillCandidates(
+            amountMinor = localParse.amountMinor,
+            currency = localParse.currency,
+            sinceMs = payload.createdAtMs - CROSS_CHANNEL_DEDUP_WINDOW_MS,
+            untilMs = payload.createdAtMs + CROSS_CHANNEL_DEDUP_WINDOW_MS
+        )
+        return recent.filter { cand ->
+            cand.direction == localParse.direction &&
+                abs(payload.createdAtMs - cand.occurredAtMs) <= CROSS_CHANNEL_DEDUP_WINDOW_MS
+        }
+            .sortedBy { abs(it.occurredAtMs - payload.createdAtMs) }
+            .take(DeepSeekGatekeeperClient.MAX_CANDIDATES)
+            .map { cand -> cand to ((cand.occurredAtMs - payload.createdAtMs) / 1000L) }
+    }
+
+    /**
+     * Enforces strict Code > LLM boundaries:
+     * - Model NEVER alters amount, currency, direction, refund, or internal status.
+     * - Model NEVER silently swallows/merges or ignores an active financial notification.
+     * - Displayed reason comes strictly from local closed-set [GatekeeperReasonCode.localSummary].
+     */
+    private fun applyGatekeeperDecisionSafely(
+        local: AiParseResult,
+        decision: GatekeeperDecision?
+    ): AiParseResult {
+        if (decision == null) return local
+        val genericCategories = setOf("日用", "副业/其他收入", "人情转账")
+        val finalCategory = if (decision.suggestedCategory != null &&
+            decision.confidence >= 0.75 &&
+            local.category in genericCategories
+        ) {
+            decision.suggestedCategory
+        } else {
+            local.category
+        }
+        val extraNeedsReview = decision.action == GatekeeperAction.SUGGEST_MERGE ||
+            decision.action == GatekeeperAction.SUGGEST_NOISE ||
+            decision.confidence < 0.70
+        val merchantSuggestionSuffix = if (decision.suggestedMerchant != null &&
+            isGenericMerchantName(local.merchant)
+        ) {
+            "（参考商户:${decision.suggestedMerchant}）"
+        } else {
+            ""
+        }
+        val closedReason = "${local.reasoning} [${decision.reasonCode.localSummary}$merchantSuggestionSuffix]"
+        return local.copy(
+            category = finalCategory,
+            needsReview = local.needsReview || extraNeedsReview,
+            reasoning = closedReason,
+            aiModeUsed = "deepseek_gatekeeper"
+        )
     }
 
     private fun isGroupAlreadyCommitted(queueId: String, payload: MergedPayload): Boolean {
@@ -2229,9 +2661,15 @@ class LedgerEngine(
             val mCurr = monthlyAll.filter { it.currency == curr }
             val mActive = mCurr.filter { it.status == TxStatus.RECORDED || it.status == TxStatus.NEEDS_REVIEW }
             val grossMinor = mActive.filter { it.direction == TxDirection.EXPENSE }.sumOf { it.amountMinor }
+            val suspectDupMinor = mActive.filter {
+                it.status == TxStatus.NEEDS_REVIEW &&
+                    it.direction == TxDirection.EXPENSE &&
+                    !it.relatedTxId.isNullOrBlank()
+            }.sumOf { it.amountMinor }
             val refundMinor = mActive.filter { it.direction == TxDirection.REFUND }.sumOf { it.amountMinor }
             val offsetMinor = mActive.filter { it.direction == TxDirection.REIMBURSEMENT_OFFSET }.sumOf { it.amountMinor }
             val netPersonalMinor = grossMinor - refundMinor - offsetMinor
+            val estimatedDedupedNetMinor = (netPersonalMinor - suspectDupMinor).coerceAtLeast(0L)
             val incomeMinor = mActive.filter { it.direction == TxDirection.INCOME }.sumOf { it.amountMinor }
             val cashInflowMinor = incomeMinor + refundMinor + offsetMinor
             val netBalMinor = incomeMinor - netPersonalMinor
@@ -2251,13 +2689,18 @@ class LedgerEngine(
                 needsReviewCount = allCurr.count { it.status == TxStatus.NEEDS_REVIEW },
                 ignoredCount = currIgnored.size,
                 internalTransferCount = currIgnored.count { it.direction == TxDirection.INTERNAL_TRANSFER },
-                otherIgnoredCount = currIgnored.count { it.direction != TxDirection.INTERNAL_TRANSFER }
+                otherIgnoredCount = currIgnored.count { it.direction != TxDirection.INTERNAL_TRANSFER },
+                suspectDuplicateExpenseMinor = suspectDupMinor,
+                estimatedDedupedNetMinor = estimatedDedupedNetMinor
             )
         }
 
         val cny = byCurrency["CNY"]!!
         val internalTotal = ignored.count { it.direction == TxDirection.INTERNAL_TRANSFER }
         val otherIgnoredTotal = ignored.count { it.direction != TxDirection.INTERNAL_TRANSFER }
+        val nonBufferedQueue = synchronized(bufferLock) {
+            store.listOfflineQueue().filter { it.queueId !in buffers }
+        }
         return LedgerSummary(
             grossExpense = MoneyMath.minorToDouble(cny.grossExpenseMinor, 2),
             totalRefund = MoneyMath.minorToDouble(cny.totalRefundMinor, 2),
@@ -2270,7 +2713,10 @@ class LedgerEngine(
             ignoredCount = ignored.size,
             internalTransferCount = internalTotal,
             otherIgnoredCount = otherIgnoredTotal,
-            offlineQueueCount = synchronized(bufferLock) { store.listOfflineQueue().count { it.queueId !in buffers } },
+            offlineQueueCount = nonBufferedQueue.size,
+            pausedQueueCount = nonBufferedQueue.count { it.pausedByAuth },
+            suspectDuplicateExpense = MoneyMath.minorToDouble(cny.suspectDuplicateExpenseMinor, 2),
+            estimatedDedupedNetExpense = MoneyMath.minorToDouble(cny.estimatedDedupedNetMinor, 2),
             dbSizeBytes = store.getDbSizeBytes(),
             byCurrency = byCurrency
         )
@@ -2291,6 +2737,28 @@ class LedgerEngine(
         val payload = buildMergedPayload(group)
         if (payload.redactionNotes.isNotEmpty()) {
             store.addLog("SANITIZE", "隐私脱敏：${payload.redactionNotes.joinToString("、")}", payload.sanitizedText)
+        }
+        val activeAutoGateAuthId = cloudAiStore?.currentAutoGateAuthId()
+        if (activeAutoGateAuthId != null) {
+            // Persist first with the exact non-reusable authorization UUID so network I/O NEVER runs under
+            // replayLock, and offline/timeout events survive process death without cross-restart auth collisions.
+            val errCode = if (isNetworkAvailable()) "" else "OFFLINE"
+            store.enqueueOffline(
+                OfflineQueueItem(
+                    queueId = group.groupId,
+                    enqueuedAtMs = nowProvider(),
+                    payload = payload,
+                    autoGateAuthId = activeAutoGateAuthId,
+                    lastErrorCode = errCode
+                )
+            )
+            if (errCode == "OFFLINE") {
+                store.addLog(
+                    "OFFLINE_QUEUE",
+                    "当前无网络，已将【${payload.sourceChannels.joinToString("+")} ${MoneyMath.formatUnsignedMinor(payload.amountMinor ?: 0L, payload.currency, payload.scale)}】暂存待 AI 审核队列"
+                )
+            }
+            return null
         }
         if (aiConfig.isRealApiEnabled && !isNetworkAvailable()) {
             store.enqueueOffline(OfflineQueueItem(group.groupId, nowProvider(), payload))
@@ -2313,13 +2781,17 @@ class LedgerEngine(
     }
 
     private fun finalizePayload(payload: MergedPayload): List<Transaction> {
-        val ai = parse(effectiveAiConfig(aiConfig), profile, payload)
+        val ai = runLocalParse(payload)
         return synchronized(finalizeLock) {
             commitParsedTransactions(payload, ai)
         }
     }
 
-    private fun commitParsedTransactions(payload: MergedPayload, ai: AiParseResult): List<Transaction> {
+    private fun commitParsedTransactions(
+        payload: MergedPayload,
+        ai: AiParseResult,
+        aiGateSuggestedTargetTxId: String? = null
+    ): List<Transaction> {
         val now = nowProvider()
         val sources = payload.sources.ifEmpty {
             listOf(
@@ -2437,7 +2909,7 @@ class LedgerEngine(
             store.addLog("CROSS_CHANNEL_REVIEW", "2分钟内存在同额组合支付分摊候选，已保留独立账单待核对")
         }
 
-        // Cross-channel 2-minute review hint (NEVER silently swallows an independent transaction):
+        // Cross-channel 5-minute review hint (NEVER silently swallows an independent transaction):
         // Keeps the new transaction as an independent ledger row and flags NEEDS_REVIEW + relatedTxId
         // so the user can explicitly confirm merge or keep both independent.
         if (status == TxStatus.RECORDED &&
@@ -2453,8 +2925,21 @@ class LedgerEngine(
             if (reviewCand != null) {
                 status = TxStatus.NEEDS_REVIEW
                 relatedTxId = reviewCand.id
-                reasoning = "$reasoning [2分钟内存在同额跨渠道记录，已保留独立账单并标记待核对，可在详情页一键合并或保留为独立记录]"
-                store.addLog("CROSS_CHANNEL_REVIEW", "2分钟内存在同额跨渠道候选，已保留独立账单待核对")
+                reasoning = "$reasoning [5分钟内存在同额跨渠道记录，已保留独立账单并标记待核对，可在详情页一键合并或保留为独立记录]"
+                store.addLog("CROSS_CHANNEL_REVIEW", "5分钟内存在同额跨渠道候选，已保留独立账单待核对")
+            }
+        }
+        if (relatedTxId == null && !aiGateSuggestedTargetTxId.isNullOrBlank()) {
+            val gateTarget = store.getTransaction(aiGateSuggestedTargetTxId)
+            if (gateTarget != null &&
+                gateTarget.currency == ai.currency &&
+                gateTarget.amountMinor == ai.amountMinor &&
+                gateTarget.direction == direction
+            ) {
+                relatedTxId = gateTarget.id
+                if (status == TxStatus.RECORDED) {
+                    status = TxStatus.NEEDS_REVIEW
+                }
             }
         }
 
@@ -2719,23 +3204,37 @@ class LedgerEngine(
         val sorted = group.clues.sortedByDescending { it.priority }
         val primary = sorted.first()
 
+        // Decouple funding account from payee/credit-institution names:
+        // Bank cards (explicit cardTail or bank app/SMS) MUST NEVER be overwritten by payee terms like 抖音月付/花呗.
+        val bankClue = sorted.firstOrNull { (it.raw.appName.contains("银行") || extractBankNameFromText(it.raw.title, it.raw.content) != null) && it.cardTail != null }
+            ?: sorted.firstOrNull { it.cardTail != null }
+            ?: sorted.firstOrNull { it.raw.appName.contains("银行") }
+
         var paymentMethod = ""
-        for (c in sorted) {
-            val t = "${c.raw.title} ${c.raw.content}"
-            when {
-                t.contains("花呗") -> { paymentMethod = "花呗"; break }
-                t.contains("美团月付") -> { paymentMethod = "美团月付"; break }
-                t.contains("抖音月付") -> { paymentMethod = "抖音月付"; break }
-                t.contains("信用卡") -> {
-                    paymentMethod = if (c.cardTail != null) "${c.raw.appName}(尾号${c.cardTail})" else "信用卡"
-                    break
+        if (bankClue != null && bankClue.cardTail != null) {
+            val bankName = if (bankClue.raw.appName.contains("银行")) {
+                bankClue.raw.appName
+            } else {
+                extractBankNameFromText(bankClue.raw.title, bankClue.raw.content) ?: bankClue.raw.appName
+            }
+            val isCreditCard = "${bankClue.raw.title} ${bankClue.raw.content}".contains("信用卡")
+            paymentMethod = if (isCreditCard) "$bankName(尾号${bankClue.cardTail})" else "$bankName(${bankClue.cardTail})"
+        }
+        if (paymentMethod.isBlank()) {
+            for (c in sorted) {
+                val t = "${c.raw.title} ${c.raw.content}"
+                when {
+                    t.contains("花呗") -> { paymentMethod = "花呗"; break }
+                    t.contains("美团月付") -> { paymentMethod = "美团月付"; break }
+                    t.contains("抖音月付") -> { paymentMethod = "抖音月付"; break }
+                    t.contains("信用卡") -> {
+                        paymentMethod = if (c.cardTail != null) "${c.raw.appName}(尾号${c.cardTail})" else "信用卡"
+                        break
+                    }
                 }
             }
         }
         if (paymentMethod.isBlank()) {
-            val bankClue = sorted.firstOrNull { it.raw.appName.contains("银行") && it.cardTail != null }
-                ?: sorted.firstOrNull { it.raw.appName.contains("银行") }
-                ?: sorted.firstOrNull { it.cardTail != null }
             paymentMethod = when {
                 bankClue != null -> if (bankClue.cardTail != null) "${bankClue.raw.appName}(${bankClue.cardTail})" else bankClue.raw.appName
                 primary.raw.content.contains("零钱") -> "微信零钱"
@@ -2973,6 +3472,7 @@ class LedgerEngine(
         }
 
         val merchantHint = notificationMerchant(notif)
+        val parsedBodyMinuteMs = parseBankBodyEventMinuteMs("${notif.title} ${notif.content}", notif.timestampMs)
         val fp = notif.dedupFingerprintOverride?.takeIf { it.isNotBlank() }
             ?: shortFingerprint(notif.appPackage, notif.sourceType, primaryCand?.amountMinor, primaryCand?.currency ?: "CNY", merchantHint, notif.timestampMs / 60_000L)
         val sourceRecord = TransactionSource(
@@ -2982,7 +3482,7 @@ class LedgerEngine(
             appName = notif.appName,
             externalId = notif.externalId,
             observedAtMs = nowProvider(),
-            sourceEventTimeMs = notif.timestampMs,
+            sourceEventTimeMs = parsedBodyMinuteMs ?: notif.timestampMs,
             amountCandidates = extraction.candidates,
             matcherVersion = "v3-local-1",
             shortFingerprint = fp,
@@ -3208,6 +3708,10 @@ class LedgerEngine(
 
         val incomingExternalIds = sources.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }.toSet()
         val incomingTail = extractOwnCardTail(ai.paymentMethod, payload.sanitizedText)
+            ?: sources.firstNotNullOfOrNull { it.cardTail }
+        val incomingBalanceMinor = sources.flatMap { it.amountCandidates }
+            .firstOrNull { it.role == AmountRole.BALANCE }?.amountMinor
+        val incomingEventTimeMs = sources.firstNotNullOfOrNull { it.sourceEventTimeMs } ?: payload.createdAtMs
         val incomingRoles = sources.map { Triple(it.appPackage, it.sourceType, classifyChannelRole(it.appPackage, it.appName, it.sourceType)) }
         val incomingMerchantConcrete = !isAcquirerOrBankGenericMerchant(ai.merchant)
 
@@ -3216,7 +3720,12 @@ class LedgerEngine(
                 (cand.direction == TxDirection.REFUND && ai.direction == TxDirection.INCOME) ||
                 (cand.direction == TxDirection.INCOME && ai.direction == TxDirection.REFUND)
             if (!sameDir) return@filter false
-            if (abs(payload.createdAtMs - cand.occurredAtMs) > CROSS_CHANNEL_DEDUP_WINDOW_MS) return@filter false
+
+            val existingSources = store.listSourcesForTransaction(cand.id).map { it.first }
+            val candEventTimeMs = existingSources.firstNotNullOfOrNull { it.sourceEventTimeMs } ?: cand.occurredAtMs
+            val arrivalDelta = abs(payload.createdAtMs - cand.occurredAtMs)
+            val bodyMinuteDelta = abs(incomingEventTimeMs - candEventTimeMs)
+            if (arrivalDelta > CROSS_CHANNEL_DEDUP_WINDOW_MS && bodyMinuteDelta > 60_000L) return@filter false
 
             // Two explicitly distinct concrete merchants (neither is generic/acquirer) are independent purchases!
             val candMerchantConcrete = !isAcquirerOrBankGenericMerchant(cand.merchant)
@@ -3226,7 +3735,6 @@ class LedgerEngine(
                 return@filter false
             }
 
-            val existingSources = store.listSourcesForTransaction(cand.id).map { it.first }
             val existingExternalIds = existingSources.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }.toSet()
             if (incomingExternalIds.isNotEmpty() && existingExternalIds.isNotEmpty() &&
                 incomingExternalIds.intersect(existingExternalIds).isEmpty()
@@ -3235,8 +3743,18 @@ class LedgerEngine(
             }
 
             val candTail = extractOwnCardTail(cand.paymentMethod, cand.sanitizedText)
+                ?: existingSources.firstNotNullOfOrNull { it.cardTail }
             if (incomingTail != null && candTail != null && incomingTail != candTail) {
                 return@filter false
+            }
+
+            // Same-card balance conflict guard: two rapid identical-amount charges on the same card yield different balances
+            if (incomingTail != null && candTail == incomingTail && incomingBalanceMinor != null) {
+                val candBalanceMinor = existingSources.flatMap { it.amountCandidates }
+                    .firstOrNull { it.role == AmountRole.BALANCE }?.amountMinor
+                if (candBalanceMinor != null && abs(incomingBalanceMinor - candBalanceMinor) > 1L) {
+                    return@filter false
+                }
             }
 
             // Reject if existing tx already has a source from the exact same (appPackage, sourceType) channel
@@ -3281,9 +3799,59 @@ class LedgerEngine(
 
     companion object {
         private const val BILL_RECONCILE_WINDOW_MS = 180_000L
-        private const val CROSS_CHANNEL_DEDUP_WINDOW_MS = 120_000L
+        private const val CROSS_CHANNEL_DEDUP_WINDOW_MS = 300_000L
         private const val SMS_EXACT_DEDUP_WINDOW_MS = 60_000L
         private const val MAX_SMS_EXACT_DEDUP_ENTRIES = 256
+
+        private val BANK_NAME_REGEX = Regex("""(中国建设银行|建设银行|中国工商银行|工商银行|中国农业银行|农业银行|中国银行|交通银行|招商银行|邮储银行|邮政储蓄银行|平安银行|中信银行|光大银行|民生银行|兴业银行|浦发银行|广发银行|华夏银行|北京银行|上海银行|宁波银行|江苏银行)""")
+        private val BANK_BODY_TIME_CN_REGEX = Regex("""(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2})[:：时](\d{1,2})分?""")
+        private val BANK_BODY_TIME_DASH_REGEX = Regex("""(?:(\d{4})-)?(\d{2})-(\d{2})\s+(\d{2}):(\d{2})""")
+
+        internal fun extractBankNameFromText(title: String, content: String): String? {
+            return BANK_NAME_REGEX.find("$title $content")?.groupValues?.getOrNull(1)
+        }
+
+        /**
+         * Extracts minute-precision bank transaction timestamp from notification/SMS body with
+         * year-rollover handling in local timezone. Used ONLY for candidate matching (never fabricates strong IDs).
+         */
+        internal fun parseBankBodyEventMinuteMs(
+            text: String,
+            referenceObservedMs: Long,
+            zone: java.time.ZoneId = java.time.ZoneId.systemDefault()
+        ): Long? {
+            val m = BANK_BODY_TIME_CN_REGEX.find(text) ?: BANK_BODY_TIME_DASH_REGEX.find(text) ?: return null
+            val refZdt = java.time.Instant.ofEpochMilli(referenceObservedMs).atZone(zone)
+            val explicitYear = m.groupValues[1].toIntOrNull()
+            val month = m.groupValues[2].toIntOrNull() ?: return null
+            val day = m.groupValues[3].toIntOrNull() ?: return null
+            val hour = m.groupValues[4].toIntOrNull() ?: return null
+            val minute = m.groupValues[5].toIntOrNull() ?: return null
+            if (month !in 1..12 || day !in 1..31 || hour !in 0..23 || minute !in 0..59) return null
+
+            val candidateYears = if (explicitYear != null) {
+                listOf(explicitYear)
+            } else {
+                listOf(refZdt.year, refZdt.year - 1, refZdt.year + 1)
+            }
+            var bestMs: Long? = null
+            var bestDiff = Long.MAX_VALUE
+            for (y in candidateYears) {
+                val ms = runCatching {
+                    java.time.LocalDateTime.of(y, month, day, hour, minute)
+                        .atZone(zone)
+                        .toInstant()
+                        .toEpochMilli()
+                }.getOrNull() ?: continue
+                val diff = abs(ms - referenceObservedMs)
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    bestMs = ms
+                }
+            }
+            // Reject stale/future timestamps more than 24h away from observed time
+            return if (bestMs != null && bestDiff <= 86_400_000L) bestMs else null
+        }
 
         // Consumer/e-commerce/food/ride platforms are strictly separated from financial settlement channels
         // (WeChat, Alipay, UnionPay, DCEP, Banks, SMS): they must never generate cash INCOME from promo pushes.

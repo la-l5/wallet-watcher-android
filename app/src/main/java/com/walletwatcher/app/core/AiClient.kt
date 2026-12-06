@@ -292,7 +292,23 @@ object AiClient {
 
     internal fun parseDirection(value: String) = TxDirection.valueOf(value.trim().uppercase())
 
-    internal fun parseMock(profile: UserProfile, payload: MergedPayload): AiParseResult {
+    internal fun isLikelyCreditRepaymentText(text: String): Boolean {
+        if (listOf("信用卡还款", "花呗还款", "白条还款", "月付还款", "自动还款", "账单还款", "分期还款").any { text.contains(it) }) {
+            return true
+        }
+        val creditInstCues = listOf("小额贷款", "消费金融", "信用购", "月付", "白条", "花呗")
+        val bankDebitCues = listOf("储蓄账户", "账户", "尾号", "银行")
+        val expenseCues = listOf("支出", "扣款", "划扣", "代扣", "还款")
+        return creditInstCues.any { text.contains(it) } &&
+            bankDebitCues.any { text.contains(it) } &&
+            expenseCues.any { text.contains(it) }
+    }
+
+    internal fun parseMock(
+        profile: UserProfile,
+        payload: MergedPayload,
+        creditRepaymentPolicy: CreditRepaymentPolicy = CreditRepaymentPolicy.IGNORE_AS_INTERNAL
+    ): AiParseResult {
         val text = payload.sanitizedText
         val amountMinor = payload.amountMinor ?: 0L
         val currency = payload.currency
@@ -322,7 +338,15 @@ object AiClient {
         }
 
         // 2. Internal transfer checks
-        val internalReason = payload.preInternalReason ?: detectInternalReason(text, profile)
+        val rawPreInternal = payload.preInternalReason
+        val hasMixedInterestOrFee = payload.feeCandidateId == null &&
+            listOf("利息", "罚息", "滞纳金", "违约金", "分期费用").any { text.contains(it) }
+        val isCreditPreInternal = rawPreInternal != null &&
+            (rawPreInternal.contains("还款") || isLikelyCreditRepaymentText(text))
+        val skipPreCreditInternal = isCreditPreInternal &&
+            (creditRepaymentPolicy == CreditRepaymentPolicy.RECORD_AS_EXPENSE || hasMixedInterestOrFee)
+        val internalReason = (if (skipPreCreditInternal) null else rawPreInternal)
+            ?: detectInternalReason(text, profile, creditRepaymentPolicy, hasSeparateFee = payload.feeCandidateId != null)
         if (internalReason != null) {
             var merchant = preferredMerchant ?: extractMerchant(text)
             if (merchant == "未知商户") {
@@ -409,6 +433,8 @@ object AiClient {
             reasoning = when {
                 text.contains("分期购机") || text.contains("分期消费") ->
                     "分期消费按消费时确认总额入账，后续本金还款按内部划转处理。"
+                isLikelyCreditRepaymentText(text) && creditRepaymentPolicy == CreditRepaymentPolicy.RECORD_AS_EXPENSE ->
+                    "授信/月付自动扣款，按当前设置记为支出（可在设置中切换为内部还款）。"
                 listOf("花呗", "信用卡", "月付", "白条").any { text.contains(it) } ->
                     "信用支付单笔消费，按“消费时记支出、月底还款忽略”原则入账。"
                 listOf("免密", "极速", "乘车码", "自动扣款", "确认收货").any { text.contains(it) } ->
@@ -441,7 +467,12 @@ object AiClient {
         )
     }
 
-    private fun detectInternalReason(text: String, profile: UserProfile): String? {
+    private fun detectInternalReason(
+        text: String,
+        profile: UserProfile,
+        creditRepaymentPolicy: CreditRepaymentPolicy = CreditRepaymentPolicy.IGNORE_AS_INTERNAL,
+        hasSeparateFee: Boolean = false
+    ): String? {
         val isMembershipOrPurchase = listOf("会员", "续费", "课程", "套餐", "商城", "软件").any { text.contains(it) }
         val isDividend = listOf("分红", "股息").any { text.contains(it) }
         val hasTransferContext = listOf("转账", "存管", "转出", "转入", "划转", "证券", "保证金", "银证").any { text.contains(it) }
@@ -450,7 +481,12 @@ object AiClient {
         ) {
             return "银行与证券账户互转（银证转账），资产仍在本人名下。"
         }
-        if (listOf("信用卡还款", "花呗还款", "白条还款", "月付还款", "自动还款", "账单还款", "分期还款").any { text.contains(it) }) {
+        val explicitPrincipalRepayment = listOf("信用卡还款", "花呗还款", "白条还款", "月付还款", "自动还款", "账单还款", "分期还款").any { text.contains(it) }
+        val hasMixedInterestOrFee = !hasSeparateFee && listOf("利息", "罚息", "滞纳金", "违约金", "分期费用").any { text.contains(it) }
+        if (explicitPrincipalRepayment &&
+            creditRepaymentPolicy == CreditRepaymentPolicy.IGNORE_AS_INTERNAL &&
+            !hasMixedInterestOrFee
+        ) {
             return "信用账单还款，消费时已记账，还款属于内部流转。"
         }
         if (listOf("零钱提现", "余额提现", "提现至", "提现到", "零钱充值", "余额充值", "提现").any { text.contains(it) } &&

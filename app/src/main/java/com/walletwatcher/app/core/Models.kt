@@ -375,11 +375,20 @@ data class Transaction(
         get() = MoneyMath.minorToDouble(amountMinor, scale)
 }
 
+enum class CreditRepaymentPolicy {
+    RECORD_AS_EXPENSE,
+    IGNORE_AS_INTERNAL
+}
+
 data class OfflineQueueItem(
     val queueId: String,
     val enqueuedAtMs: Long,
     val payload: MergedPayload,
-    val failures: Int = 0
+    val failures: Int = 0,
+    val autoGateAuthId: String? = null,
+    val nextRetryAtMs: Long = 0L,
+    val lastErrorCode: String = "",
+    val pausedByAuth: Boolean = false
 )
 
 data class AuditLogEntry(
@@ -404,7 +413,9 @@ data class CurrencyTotals(
     val needsReviewCount: Int,
     val ignoredCount: Int,
     val internalTransferCount: Int = 0,
-    val otherIgnoredCount: Int = 0
+    val otherIgnoredCount: Int = 0,
+    val suspectDuplicateExpenseMinor: Long = 0L,
+    val estimatedDedupedNetMinor: Long = netPersonalExpenseMinor
 )
 
 data class LedgerSummary(
@@ -420,6 +431,9 @@ data class LedgerSummary(
     val internalTransferCount: Int = 0,
     val otherIgnoredCount: Int = 0,
     val offlineQueueCount: Int,
+    val pausedQueueCount: Int = 0,
+    val suspectDuplicateExpense: Double = 0.0,
+    val estimatedDedupedNetExpense: Double = netExpense,
     val dbSizeBytes: Long,
     val byCurrency: Map<String, CurrencyTotals> = emptyMap()
 )

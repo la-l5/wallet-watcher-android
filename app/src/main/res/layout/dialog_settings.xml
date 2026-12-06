@@ -54,14 +54,14 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
-                android:text="可选 DeepSeek 智能分类（默认关闭 · 仅手动单笔触发）"
+                android:text="可选 DeepSeek 智能分类与入账前 AI 审单（默认关闭）"
                 android:textStyle="bold" />
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="固定官方 HTTPS 接口（api.deepseek.com），仅发送脱敏后的商户名与收支方向，绝不发送金额、原通知或截图；API Key 由系统 Keystore AES-GCM 加密存放在本机无备份目录，不进入账本备份。自动记账核心始终 100% 离线运行。"
+                android:text="固定官方 HTTPS 接口（api.deepseek.com），仅发送白名单结构化摘要（脱敏商户标签、渠道角色、网关/还款提示与候选相对时间），绝不发送原通知正文、卡号、余额或截图；API Key 由系统 Keystore AES-GCM 加密存放在本机无备份目录，不进入账本备份。"
                 android:textColor="@color/text_muted"
                 android:textSize="11sp" />
 
@@ -70,6 +70,19 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="启用 DeepSeek 单笔智能分类建议" />
+
+            <CheckBox
+                android:id="@+id/cbAutoAiGatekeeper"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="开启每笔入账前 AI 审单（断网暂存队列，联网自动补审）" />
+
+            <CheckBox
+                android:id="@+id/cbCreditRepaymentAsExpense"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="信用/月付/小贷自动扣款默认记为支出（独立本地规则，取消则明确本金还款归内部流转）" />
 
             <TextView
                 android:id="@+id/tvCloudAiStatus"
@@ -93,14 +106,29 @@
                 android:hint="DeepSeek API Key（留空保持已有密钥，点下方可清空）"
                 android:inputType="textPassword" />
 
-            <Button
-                android:id="@+id/btnClearCloudAiKey"
-                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                android:layout_width="wrap_content"
-                android:layout_height="34dp"
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="清空已存 API Key 并关闭"
-                android:textSize="11sp" />
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnClearCloudAiKey"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:text="清空已存 API Key 并关闭"
+                    android:textSize="11sp" />
+
+                <Button
+                    android:id="@+id/btnCommitPendingQueueLocal"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:layout_marginStart="6dp"
+                    android:text="待审队列立即本地入账"
+                    android:textSize="11sp" />
+            </LinearLayout>
         </LinearLayout>
 
         <TextView

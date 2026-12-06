@@ -86,18 +86,37 @@ class WalletApp : Application() {
         }
     }
 
+    private val replayWakeupPending = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun onCreate() {
         super.onCreate()
         val db = LedgerDatabase(this)
         engine = LedgerEngine(
             store = db,
-            isNetworkAvailable = { false },
+            isNetworkAvailable = { checkNetworkAvailable() },
             dedupWindowMs = 10_000L,
             mirrorWindowMs = 180_000L,
-            forceLocalOnly = true
+            forceLocalOnly = true,
+            creditRepaymentPolicyProvider = { cloudAiStore.loadCreditRepaymentPolicy() },
+            cloudAiStore = cloudAiStore
         )
+        cloudAiStore.addInvalidationListener {
+            engine.abortAllQueueGatekeeperCalls()
+        }
         backupManager = BackupManager(engine)
         startBufferFlusher()
+        registerNetworkRecoveryCallback()
+    }
+
+    fun requestQueueReplayWakeup() {
+        if (!replayWakeupPending.compareAndSet(false, true)) return
+        appScope.launch {
+            try {
+                runCatching { engine.replayOfflineQueue() }
+            } finally {
+                replayWakeupPending.set(false)
+            }
+        }
     }
 
     fun checkNetworkAvailable(): Boolean {
@@ -149,7 +168,7 @@ class WalletApp : Application() {
                     ticks = 0
                     runCatching {
                         if (engine.store.listOfflineQueue().isNotEmpty()) {
-                            engine.replayOfflineQueue()
+                            requestQueueReplayWakeup()
                         }
                     }
                 }
@@ -163,9 +182,7 @@ class WalletApp : Application() {
         runCatching {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    appScope.launch {
-                        runCatching { engine.replayOfflineQueue() }
-                    }
+                    requestQueueReplayWakeup()
                 }
             })
         }
