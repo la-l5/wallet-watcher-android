@@ -98,7 +98,8 @@ class WalletApp : Application() {
             mirrorWindowMs = 180_000L,
             forceLocalOnly = true,
             creditRepaymentPolicyProvider = { cloudAiStore.loadCreditRepaymentPolicy() },
-            cloudAiStore = cloudAiStore
+            cloudAiStore = cloudAiStore,
+            autoMergeHighConfidenceProvider = { cloudAiStore.loadAutoMergeHighConfidence() }
         )
         cloudAiStore.addInvalidationListener {
             engine.abortAllQueueGatekeeperCalls()

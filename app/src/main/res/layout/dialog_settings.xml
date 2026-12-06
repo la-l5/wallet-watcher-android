@@ -84,6 +84,13 @@
                 android:checked="true"
                 android:text="信用/月付/小贷自动扣款默认记为支出（独立本地规则，取消则明确本金还款归内部流转）" />
 
+            <CheckBox
+                android:id="@+id/cbAutoMergeHighConfidence"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="高把握跨渠道自动合并（同卡/紧耦合或 AI 确认自动去重，保留双来源可一键拆回）" />
+
             <TextView
                 android:id="@+id/tvCloudAiStatus"
                 android:layout_width="match_parent"

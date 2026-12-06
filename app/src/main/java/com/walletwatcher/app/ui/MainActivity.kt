@@ -614,7 +614,13 @@ class MainActivity : AppCompatActivity() {
             else -> "屏幕关(可选)"
         }
         val bufCount = app.engine.activeBufferCount()
-        tvServiceStatus.text = "$connText · $screenText | ${app.engine.aiConfig.displayLabel}" +
+        val cloudSettings = app.cloudAiStore.loadSettings()
+        val engineStatusLabel = when {
+            cloudSettings.enabled && cloudSettings.autoGateEnabled && cloudSettings.hasApiKey -> "DeepSeek 入账审单中"
+            cloudSettings.enabled && cloudSettings.hasApiKey -> "DeepSeek 手动分类就绪"
+            else -> app.engine.aiConfig.displayLabel
+        }
+        tvServiceStatus.text = "$connText · $screenText | $engineStatusLabel" +
             if (bufCount > 0) " | 缓冲($bufCount)" else ""
 
         val coreReadyCount = (if (notifGranted) 1 else 0) + (if (batteryExempt) 1 else 0)
@@ -1778,8 +1784,8 @@ class MainActivity : AppCompatActivity() {
                     if (isDestroyed || isFinishing) return@withContext
                     Toast.makeText(
                         this@MainActivity,
-                        if (res != null) "已拆分为 ${res.first.size} 笔独立记录" else "拆分失败（记录可能已被修改）",
-                        Toast.LENGTH_SHORT
+                        if (res != null) "已按合并边界拆回 ${res.first.size} 笔独立记录" else "无法直接拆分：该账单在合并后已被编辑或更改状态，为防覆盖修改已阻止拆分",
+                        Toast.LENGTH_LONG
                     ).show()
                     if (res != null) sheet.dismiss()
                 }
@@ -2766,6 +2772,7 @@ class MainActivity : AppCompatActivity() {
         val cbUseRealApi = view.findViewById<CheckBox>(R.id.cbUseRealApi)
         val cbAutoAiGatekeeper = view.findViewById<CheckBox>(R.id.cbAutoAiGatekeeper)
         val cbCreditRepaymentAsExpense = view.findViewById<CheckBox>(R.id.cbCreditRepaymentAsExpense)
+        val cbAutoMergeHighConfidence = view.findViewById<CheckBox>(R.id.cbAutoMergeHighConfidence)
         val tvCloudAiStatus = view.findViewById<TextView>(R.id.tvCloudAiStatus)
         val etModel = view.findViewById<EditText>(R.id.etModel)
         val etApiKey = view.findViewById<EditText>(R.id.etApiKey)
@@ -2792,6 +2799,7 @@ class MainActivity : AppCompatActivity() {
         cbUseRealApi.isChecked = cloudSettings.enabled
         cbAutoAiGatekeeper.isChecked = cloudSettings.autoGateEnabled
         cbCreditRepaymentAsExpense.isChecked = cloudSettings.creditRepaymentPolicy == com.walletwatcher.app.core.CreditRepaymentPolicy.RECORD_AS_EXPENSE
+        cbAutoMergeHighConfidence.isChecked = cloudSettings.autoMergeHighConfidence
         etModel.setText(cloudSettings.model)
         etApiKey.setText("")
         fun renderCloudStatus(s: com.walletwatcher.app.core.CloudAiSettings) {
@@ -2866,6 +2874,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     com.walletwatcher.app.core.CreditRepaymentPolicy.IGNORE_AS_INTERNAL
                 }
+                val wantAutoMerge = cbAutoMergeHighConfidence.isChecked
                 val modelInput = etModel.text.toString().trim().ifBlank { DeepSeekClassifierClient.DEFAULT_MODEL }
                 val apiKeyRaw = etApiKey.text.toString()
                 val newKeyParam: String? = if (apiKeyRaw.isBlank()) null else apiKeyRaw.trim()
@@ -2883,7 +2892,8 @@ class MainActivity : AppCompatActivity() {
                                 model = modelInput,
                                 newApiKey = newKeyParam,
                                 autoGateEnabled = wantAutoGate,
-                                creditRepaymentPolicy = wantRepaymentPolicy
+                                creditRepaymentPolicy = wantRepaymentPolicy,
+                                autoMergeHighConfidence = wantAutoMerge
                             )
                         }
                     } else {
@@ -2909,6 +2919,7 @@ class MainActivity : AppCompatActivity() {
                             "已保存$cloudHint",
                             Toast.LENGTH_SHORT
                         ).show()
+                        refreshUi()
                     }
                 }
             }

@@ -22,10 +22,11 @@ data class CloudAiSettings(
     val model: String = DeepSeekClassifierClient.DEFAULT_MODEL,
     val hasApiKey: Boolean = false,
     val endpointId: String = DeepSeekClassifierClient.ENDPOINT_ID,
-    val creditRepaymentPolicy: CreditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE
+    val creditRepaymentPolicy: CreditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE,
+    val autoMergeHighConfidence: Boolean = true
 ) {
     override fun toString(): String =
-        "CloudAiSettings(enabled=$enabled, autoGateEnabled=$autoGateEnabled, model=$model, hasApiKey=$hasApiKey, endpointId=$endpointId, creditRepaymentPolicy=$creditRepaymentPolicy)"
+        "CloudAiSettings(enabled=$enabled, autoGateEnabled=$autoGateEnabled, model=$model, hasApiKey=$hasApiKey, endpointId=$endpointId, creditRepaymentPolicy=$creditRepaymentPolicy, autoMergeHighConfidence=$autoMergeHighConfidence)"
 }
 
 /**
@@ -125,7 +126,8 @@ class SecureCloudAiStore internal constructor(
             model = meta.model,
             hasApiKey = hasSecret && endpointBound,
             endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
-            creditRepaymentPolicy = meta.creditRepaymentPolicy
+            creditRepaymentPolicy = meta.creditRepaymentPolicy,
+            autoMergeHighConfidence = meta.autoMergeHighConfidence
         )
     }
 
@@ -159,13 +161,18 @@ class SecureCloudAiStore internal constructor(
         readMetaLocked().creditRepaymentPolicy
     }
 
+    fun loadAutoMergeHighConfidence(): Boolean = synchronized(lock) {
+        readMetaLocked().autoMergeHighConfidence
+    }
+
     fun saveSettings(
         enabled: Boolean,
         model: String,
         newApiKey: String?,
         endpointId: String = DeepSeekClassifierClient.ENDPOINT_ID,
         autoGateEnabled: Boolean? = null,
-        creditRepaymentPolicy: CreditRepaymentPolicy? = null
+        creditRepaymentPolicy: CreditRepaymentPolicy? = null,
+        autoMergeHighConfidence: Boolean? = null
     ): CloudAiSettings {
         var shouldInvalidate = false
         try {
@@ -190,6 +197,7 @@ class SecureCloudAiStore internal constructor(
                 // Never implicitly revive auto-gate from stale meta when the previous triple binding is invalid.
                 val targetAutoGate = autoGateEnabled ?: prevAutoGateValid
                 val targetRepaymentPolicy = creditRepaymentPolicy ?: prevMeta.creditRepaymentPolicy
+                val targetAutoMerge = autoMergeHighConfidence ?: prevMeta.autoMergeHighConfidence
                 val endpointChanged = prevMeta.endpointId != endpointId
                 val clearingKey = newApiKey != null && newApiKey.isBlank()
                 val keyReplaced = newApiKey != null && newApiKey.isNotBlank()
@@ -248,6 +256,7 @@ class SecureCloudAiStore internal constructor(
                     put("model", cleanModel)
                     put("endpointId", endpointId)
                     put("creditRepaymentPolicy", targetRepaymentPolicy.name)
+                    put("autoMergeHighConfidence", targetAutoMerge)
                 }
                 writeBytesAtomicallyLocked(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
 
@@ -282,7 +291,8 @@ class SecureCloudAiStore internal constructor(
                     model = cleanModel,
                     hasApiKey = hasSecret && endpointId == DeepSeekClassifierClient.ENDPOINT_ID,
                     endpointId = endpointId,
-                    creditRepaymentPolicy = targetRepaymentPolicy
+                    creditRepaymentPolicy = targetRepaymentPolicy,
+                    autoMergeHighConfidence = targetAutoMerge
                 )
             }
         } finally {
@@ -311,6 +321,7 @@ class SecureCloudAiStore internal constructor(
                     put("model", prev.model)
                     put("endpointId", DeepSeekClassifierClient.ENDPOINT_ID)
                     put("creditRepaymentPolicy", prev.creditRepaymentPolicy.name)
+                    put("autoMergeHighConfidence", prev.autoMergeHighConfidence)
                 }
                 writeBytesAtomicallyLocked(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
                 if (secretDeleteError != null) {
@@ -323,7 +334,8 @@ class SecureCloudAiStore internal constructor(
                     model = prev.model,
                     hasApiKey = false,
                     endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
-                    creditRepaymentPolicy = prev.creditRepaymentPolicy
+                    creditRepaymentPolicy = prev.creditRepaymentPolicy,
+                    autoMergeHighConfidence = prev.autoMergeHighConfidence
                 )
             }
         } finally {
@@ -357,6 +369,7 @@ class SecureCloudAiStore internal constructor(
                     put("model", prev.model)
                     put("endpointId", prev.endpointId)
                     put("creditRepaymentPolicy", prev.creditRepaymentPolicy.name)
+                    put("autoMergeHighConfidence", prev.autoMergeHighConfidence)
                 }
                 writeBytesAtomicallyLocked(metaFile, metaJson.toString().toByteArray(Charsets.UTF_8))
             }
@@ -387,7 +400,8 @@ class SecureCloudAiStore internal constructor(
         val autoGateSecretDigest: String?,
         val model: String,
         val endpointId: String,
-        val creditRepaymentPolicy: CreditRepaymentPolicy
+        val creditRepaymentPolicy: CreditRepaymentPolicy,
+        val autoMergeHighConfidence: Boolean
     )
 
     private fun readMetaLocked(): StoredMeta {
@@ -399,7 +413,8 @@ class SecureCloudAiStore internal constructor(
                 autoGateSecretDigest = null,
                 model = DeepSeekClassifierClient.DEFAULT_MODEL,
                 endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
-                creditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE
+                creditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE,
+                autoMergeHighConfidence = true
             )
         }
         return runCatching {
@@ -434,7 +449,8 @@ class SecureCloudAiStore internal constructor(
                 autoGateSecretDigest = secretDigest,
                 model = safeModel,
                 endpointId = ep,
-                creditRepaymentPolicy = policy
+                creditRepaymentPolicy = policy,
+                autoMergeHighConfidence = obj.optBoolean("autoMergeHighConfidence", true)
             )
         }.getOrElse {
             StoredMeta(
@@ -444,7 +460,8 @@ class SecureCloudAiStore internal constructor(
                 autoGateSecretDigest = null,
                 model = DeepSeekClassifierClient.DEFAULT_MODEL,
                 endpointId = DeepSeekClassifierClient.ENDPOINT_ID,
-                creditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE
+                creditRepaymentPolicy = CreditRepaymentPolicy.RECORD_AS_EXPENSE,
+                autoMergeHighConfidence = true
             )
         }
     }
