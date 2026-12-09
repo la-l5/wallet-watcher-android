@@ -14,21 +14,52 @@ import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import com.walletwatcher.app.R
 import com.walletwatcher.app.WalletApp
-import com.walletwatcher.app.core.RawNotification
+import com.walletwatcher.app.core.NotificationDeliveryCoordinator
 import com.walletwatcher.app.ui.MainActivity
-import kotlinx.coroutines.launch
+import java.security.MessageDigest
 
 class WalletNotificationListenerService : NotificationListenerService() {
 
     private val app: WalletApp
         get() = application as WalletApp
 
-    private val summaryLinesLock = Any()
-    private val summaryLines = LinkedHashMap<String, List<String>>()
     private val appLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private val coordinator: NotificationDeliveryCoordinator by lazy {
+        NotificationDeliveryCoordinator(
+            ingestFn = { raw, deferOnRestore, expectedClearEpoch ->
+                app.engine.ingestNotification(
+                    raw,
+                    deferOnRestore = deferOnRestore,
+                    expectedClearEpoch = expectedClearEpoch
+                )
+            },
+            gateStateProvider = { app.engine.currentRestoreGateState() },
+            addGateListener = { l -> app.engine.addRestoreGateListener(l) },
+            removeGateListener = { l -> app.engine.removeRestoreGateListener(l) },
+            onOverflowGap = { reason, droppedCount, expectedClearEpoch ->
+                val ack = app.engine.recordNotificationOverflowGap(
+                    reason = reason,
+                    droppedCount = droppedCount,
+                    expectedClearEpoch = expectedClearEpoch
+                )
+                if (ack == com.walletwatcher.app.core.IngestAck.DURABLE) {
+                    runCatching {
+                        app.diagnosticLogs.record(
+                            category = "NOTIFY",
+                            action = "OVERFLOW_GAP",
+                            fields = mapOf("droppedCount" to droppedCount)
+                        )
+                    }
+                }
+                ack
+            }
+        )
+    }
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        coordinator.onListenerConnected()
         app.isListenerConnected = true
         app.engine.store.addLog("SERVICE", "通知监听服务已连接，开始后台守护")
         startGuardForegroundNotification()
@@ -37,16 +68,22 @@ class WalletNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
+        coordinator.onListenerDisconnected()
         app.isListenerConnected = false
         app.engine.store.addLog("SERVICE", "通知监听服务已断开（若在荣耀手机上频繁出现，请检查电池与启动管理白名单）")
         app.notifyServiceStateChanged()
     }
 
+    override fun onDestroy() {
+        coordinator.onListenerDisconnected()
+        super.onDestroy()
+    }
+
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val key = sbn?.key ?: return
-        synchronized(summaryLinesLock) {
-            summaryLines.remove(key)
-        }
+        val pkg = sbn.packageName ?: return
+        val profileKey = runCatching { sbn.user?.hashCode()?.toString() }.getOrNull() ?: "0"
+        coordinator.submitRemoved(profileKey, pkg, key)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -75,43 +112,34 @@ class WalletNotificationListenerService : NotificationListenerService() {
         // Skip empty group summary shell when child notifications arrive individually
         if (isGroupSummary && textLines.isEmpty() && content.isEmpty()) return
         if (title.isEmpty() && content.isEmpty() && textLines.isEmpty()) return
-
-        val newLines = if (isGroupSummary && textLines.isNotEmpty()) {
-            synchronized(summaryLinesLock) {
-                val previous = summaryLines.put(sbn.key, textLines).orEmpty().toMutableList()
-                if (summaryLines.size > 128) {
-                    val oldestKey = summaryLines.keys.firstOrNull()
-                    if (oldestKey != null) summaryLines.remove(oldestKey)
-                }
-                textLines.filter { !previous.remove(it) }
-            }
-        } else {
-            textLines
-        }
-        if (isGroupSummary && (newLines.isEmpty() || textLines.isEmpty())) return
+        if (isGroupSummary && textLines.isEmpty()) return
 
         val appName = resolveAppName(pkg)
         val sourceType = if (isSmsPackage(pkg)) "sms" else "notification"
-
-        val raw = RawNotification(
-            appPackage = pkg,
-            appName = appName,
-            title = title.ifEmpty { appName },
-            content = content.ifEmpty { textLines.joinToString("；") },
-            timestampMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
-            sourceType = sourceType,
-            isGroupSummary = isGroupSummary && textLines.isNotEmpty(),
-            notificationId = sbn.key,
-            subMessages = if (isGroupSummary) newLines else emptyList()
-        )
+        val profileKey = runCatching { sbn.user?.hashCode()?.toString() }.getOrNull() ?: "0"
+        val groupKeyHash = sbn.groupKey?.takeIf { it.isNotBlank() }?.let { gk ->
+            MessageDigest.getInstance("SHA-256").digest(gk.toByteArray(Charsets.UTF_8))
+                .take(4).joinToString("") { "%02x".format(it) }
+        }.orEmpty()
 
         app.lastObservedEventAtMs = System.currentTimeMillis()
         com.walletwatcher.app.ui.PermissionRouter.recordRealNotificationObserved(this, pkg)
-        app.appScope.launch {
-            runCatching {
-                app.engine.ingestNotification(raw)
-            }
-        }
+        coordinator.submitPosted(
+            NotificationDeliveryCoordinator.PostedNotificationEvent(
+                profileKey = profileKey,
+                appPackage = pkg,
+                appName = appName,
+                notifKey = sbn.key,
+                title = title,
+                content = content,
+                timestampMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                sourceType = sourceType,
+                isGroupSummary = isGroupSummary,
+                textLines = textLines,
+                notifWhenMs = notification.`when`,
+                notifGroupKeyHash = groupKeyHash
+            )
+        )
     }
 
     private fun isSmsPackage(pkg: String): Boolean {

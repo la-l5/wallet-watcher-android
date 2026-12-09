@@ -246,6 +246,20 @@ data class AiConfig(
     }
 }
 
+enum class IngestAck {
+    FILTERED,
+    DURABLE,
+    DEFERRED,
+    FAILED,
+    STALE_EPOCH
+}
+
+data class RestoreGateState(
+    val open: Boolean,
+    val gateSeq: Long,
+    val clearEpoch: Long
+)
+
 data class RawNotification(
     val appPackage: String,
     val appName: String,
@@ -261,7 +275,10 @@ data class RawNotification(
     val merchantOverride: String? = null,
     val ambiguityOverride: String? = null,
     val localItemHint: String? = null,
-    val dedupFingerprintOverride: String? = null
+    val dedupFingerprintOverride: String? = null,
+    val observationReceiptId: String? = null,
+    val notifWhenMs: Long = 0L,
+    val notifGroupKeyHash: String = ""
 )
 
 data class ParsedClue(
@@ -280,7 +297,8 @@ data class ParsedClue(
     val cardTail: String?,
     val isZeroAuth: Boolean,
     val preInternalReason: String?,
-    val sourceRecord: TransactionSource
+    val sourceRecord: TransactionSource,
+    val decisionText: String = "${raw.title} ${raw.content}"
 ) {
     val amount: Double?
         get() = amountMinor?.let { MoneyMath.minorToDouble(it, scale) }
@@ -325,7 +343,8 @@ data class MergedPayload(
     val deepLinkLabel: String,
     val sources: List<TransactionSource> = emptyList(),
     val merchantHintOverride: String? = null,
-    val localItemHint: String? = null
+    val localItemHint: String? = null,
+    val decisionTextForHints: String = ""
 ) {
     val amount: Double?
         get() = amountMinor?.let { MoneyMath.minorToDouble(it, scale) }

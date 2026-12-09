@@ -68,10 +68,17 @@ interface LedgerStore {
         untilMs: Long
     ): Pair<Transaction, TransactionSource>?
 
-    fun enqueueOffline(item: OfflineQueueItem)
+    fun enqueueOffline(item: OfflineQueueItem): Boolean
+    fun hasIngestReceipt(receiptId: String): Boolean = false
+    fun recordIngestReceipt(receiptId: String, committedAtMs: Long = System.currentTimeMillis()): Boolean = true
     fun listOfflineQueue(): List<OfflineQueueItem>
     fun removeOfflineItem(queueId: String)
     fun addLog(stage: String, message: String, sanitizedSample: String = "")
+    fun addLogStrict(stage: String, message: String, sanitizedSample: String = ""): Boolean =
+        runCatching {
+            addLog(stage, message, sanitizedSample)
+            true
+        }.getOrDefault(false)
     fun listLogs(limit: Int = 120): List<AuditLogEntry>
     fun loadProfile(): UserProfile
     fun saveProfile(profile: UserProfile)
@@ -673,8 +680,71 @@ class LedgerDatabase(
         null
     }
 
-    override fun enqueueOffline(item: OfflineQueueItem) = synchronized(lock) {
-        insertOfflineItem(writableDatabase, item)
+    override fun enqueueOffline(item: OfflineQueueItem): Boolean = synchronized(lock) {
+        val db = writableDatabase
+        if (db.inTransaction()) {
+            return@synchronized insertOfflineItem(db, item)
+        }
+        db.beginTransaction()
+        try {
+            val ok = insertOfflineItem(db, item)
+            if (ok) {
+                db.setTransactionSuccessful()
+            }
+            ok
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun hasIngestReceipt(receiptId: String): Boolean = synchronized(lock) {
+        if (receiptId.isBlank()) return@synchronized false
+        val map = loadIngestReceiptsFromDb(readableDatabase)
+        receiptId in map
+    }
+
+    override fun recordIngestReceipt(receiptId: String, committedAtMs: Long): Boolean = synchronized(lock) {
+        if (receiptId.isBlank()) return@synchronized true
+        val db = writableDatabase
+        val persist: () -> Boolean = {
+            val map = loadIngestReceiptsFromDb(db)
+            map[receiptId] = committedAtMs
+            while (map.size > MAX_PERSISTED_INGEST_RECEIPTS) {
+                val oldestKey = map.entries.minByOrNull { it.value }?.key ?: break
+                map.remove(oldestKey)
+            }
+            val obj = JSONObject()
+            for ((k, v) in map) obj.put(k, v)
+            val cv = ContentValues().apply {
+                put("key", SETTINGS_KEY_INGEST_RECEIPTS)
+                put("value_json", obj.toString())
+            }
+            db.insertWithOnConflict("settings", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L
+        }
+        if (db.inTransaction()) {
+            return@synchronized persist()
+        }
+        db.beginTransaction()
+        try {
+            val ok = persist()
+            if (ok) db.setTransactionSuccessful()
+            ok
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun loadIngestReceiptsFromDb(db: SQLiteDatabase): LinkedHashMap<String, Long> {
+        val out = LinkedHashMap<String, Long>()
+        val raw = loadSettingJson(db, SETTINGS_KEY_INGEST_RECEIPTS) ?: return out
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return out
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optLong(k, 0L)
+            if (k.isNotBlank() && v > 0L) out[k] = v
+        }
+        return out
     }
 
     override fun listOfflineQueue(): List<OfflineQueueItem> = synchronized(lock) {
@@ -693,10 +763,30 @@ class LedgerDatabase(
             put("message", message)
             put("sanitized_sample", sanitizedSample)
         }
-        writableDatabase.insert("audit_logs", null, cv)
-        writableDatabase.execSQL(
-            "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 250)"
-        )
+        val rowId = writableDatabase.insert("audit_logs", null, cv)
+        if (rowId > 0L) {
+            writableDatabase.execSQL(
+                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 250)"
+            )
+        }
+    }
+
+    override fun addLogStrict(stage: String, message: String, sanitizedSample: String): Boolean = synchronized(lock) {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("created_at_ms", System.currentTimeMillis())
+            put("stage", stage)
+            put("message", message)
+            put("sanitized_sample", sanitizedSample)
+        }
+        val rowId = db.insertOrThrow("audit_logs", null, cv)
+        if (rowId <= 0L) return@synchronized false
+        runCatching {
+            db.execSQL(
+                "DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 250)"
+            )
+        }
+        true
     }
 
     override fun listLogs(limit: Int): List<AuditLogEntry> = synchronized(lock) {
@@ -780,6 +870,7 @@ class LedgerDatabase(
             db.delete("transactions", null, null)
             db.delete("offline_queue", null, null)
             db.delete("audit_logs", null, null)
+            db.delete("settings", "key = ?", arrayOf(SETTINGS_KEY_INGEST_RECEIPTS))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1053,13 +1144,13 @@ class LedgerDatabase(
         db.insertWithOnConflict("user_rules", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
-    private fun insertOfflineItem(db: SQLiteDatabase, item: OfflineQueueItem) {
+    private fun insertOfflineItem(db: SQLiteDatabase, item: OfflineQueueItem): Boolean {
         val cv = ContentValues().apply {
             put("queue_id", item.queueId)
             put("enqueued_at_ms", item.enqueuedAtMs)
             put("payload_json", BackupCodec.offlineItemToJson(item).toString())
         }
-        db.insertWithOnConflict("offline_queue", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+        return db.insertWithOnConflict("offline_queue", null, cv, SQLiteDatabase.CONFLICT_REPLACE) != -1L
     }
 
     private fun listTransactionsFromDb(db: SQLiteDatabase, limit: Int): List<Transaction> {
@@ -1097,9 +1188,9 @@ class LedgerDatabase(
     private fun listChangesFromDb(db: SQLiteDatabase, limit: Int): List<TransactionChange> {
         val out = mutableListOf<TransactionChange>()
         val cursor = if (limit <= 0 || limit == Int.MAX_VALUE) {
-            db.rawQuery("SELECT * FROM transaction_changes ORDER BY created_at_ms DESC", null)
+            db.rawQuery("SELECT * FROM transaction_changes ORDER BY created_at_ms DESC, rowid DESC", null)
         } else {
-            db.rawQuery("SELECT * FROM transaction_changes ORDER BY created_at_ms DESC LIMIT ?", arrayOf(limit.toString()))
+            db.rawQuery("SELECT * FROM transaction_changes ORDER BY created_at_ms DESC, rowid DESC LIMIT ?", arrayOf(limit.toString()))
         }
         cursor.use { c ->
             while (c.moveToNext()) out.add(cursorToChange(c))
@@ -1267,5 +1358,7 @@ class LedgerDatabase(
     companion object {
         const val DB_NAME = "wallet_watcher.db"
         const val DB_VERSION = 3
+        private const val SETTINGS_KEY_INGEST_RECEIPTS = "ingest_receipts"
+        private const val MAX_PERSISTED_INGEST_RECEIPTS = 256
     }
 }

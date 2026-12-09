@@ -208,7 +208,9 @@ object DeepSeekGatekeeperClient {
             append("suggestedCategory must be null or one of [${allowedCats.joinToString(", ")}]. ")
             append("suggestedMerchant must be null or a short clean brand name (<=20 chars). ")
             append("reasonCode must be one of [${GatekeeperReasonCode.entries.joinToString(", ") { it.name }}]. ")
-            append("confidence must be a number in [0.0, 1.0].")
+            append("confidence must be a number in [0.0, 1.0]. ")
+            append("IMPORTANT: merchantLabel='UNKNOWN' only means the merchant was redacted or omitted locally and is NEVER evidence of noise; ")
+            append("do NOT return SUGGEST_NOISE or lower confidence merely because merchantLabel is UNKNOWN.")
         }
         val userObj = JSONObject().apply {
             put("channelRole", projection.channelRole)

@@ -99,7 +99,8 @@ class WalletApp : Application() {
             forceLocalOnly = true,
             creditRepaymentPolicyProvider = { cloudAiStore.loadCreditRepaymentPolicy() },
             cloudAiStore = cloudAiStore,
-            autoMergeHighConfidenceProvider = { cloudAiStore.loadAutoMergeHighConfidence() }
+            autoMergeHighConfidenceProvider = { cloudAiStore.loadAutoMergeHighConfidence() },
+            diagnosticLogs = diagnosticLogs
         )
         cloudAiStore.addInvalidationListener {
             engine.abortAllQueueGatekeeperCalls()

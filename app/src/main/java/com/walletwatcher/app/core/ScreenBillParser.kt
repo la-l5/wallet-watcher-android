@@ -333,6 +333,8 @@ object ScreenBillParser {
         "支付成功", "付款成功", "转账成功", "交易成功", "收款成功", "已收款", "已收钱", "你已收钱",
         "你已收款，资金已存入零钱", "已收款，资金已存入零钱", "已存入零钱，可直接消费",
         "账单详情", "完成", "返回", "关闭", "返回商家", "查看详情", "查看零钱", "查看账单",
+        "回首页", "返回首页", "回到首页", "去首页", "回商家", "继续逛逛", "逛一逛", "再逛逛",
+        "确定", "知道了", "我知道了", "好的", "立即查看",
         "微信支付", "微信收款", "支付宝", "支付宝收款", "付款方式", "支付方式", "当前状态",
         "商品", "商品说明", "商户全称", "收款方", "收款方全称", "交易对方", "转账说明",
         "支付时间", "付款时间", "收款时间", "转账时间", "创建时间", "退款时间",
@@ -347,7 +349,9 @@ object ScreenBillParser {
         "商品", "商品说明", "商户全称", "收款方", "收款方全称", "交易对方", "转账说明",
         "支付时间", "付款时间", "收款时间", "转账时间", "创建时间", "退款时间",
         "交易单号", "商户单号", "转账单号", "订单号", "商家订单号", "账单分类", "账单服务",
-        "完成", "返回", "关闭", "返回商家", "查看详情", "查看零钱", "查看账单"
+        "完成", "返回", "关闭", "返回商家", "查看详情", "查看零钱", "查看账单",
+        "回首页", "返回首页", "回到首页", "去首页", "回商家", "继续逛逛", "逛一逛", "再逛逛",
+        "确定", "知道了", "我知道了", "好的", "立即查看"
     )
 
     private val FREE_TEXT_FIELD_LABELS = setOf(
@@ -1054,9 +1058,13 @@ object ScreenBillParser {
     }
 
     private fun isValidMerchantCandidate(candidate: String, paymentMethod: String): Boolean {
-        if (candidate.length < 2 || candidate.length > 32) return false
-        if (candidate in MERCHANT_BOILERPLATE) return false
-        if (candidate in AiClient.GENERIC_GATEWAY_MERCHANTS) return false
+        val normalized = candidate.trim()
+            .replace(Regex("""^[\s<‹«〈《←·•]+"""), "")
+            .replace(Regex("""[\s>›»〉》→·•]+$"""), "")
+            .trim()
+        if (normalized.length < 2 || normalized.length > 32) return false
+        if (candidate in MERCHANT_BOILERPLATE || normalized in MERCHANT_BOILERPLATE) return false
+        if (normalized in AiClient.GENERIC_GATEWAY_MERCHANTS) return false
         if (isPrefixedByNonMerchantLabel(candidate)) return false
         if (paymentMethod.isNotBlank() && (candidate == paymentMethod || paymentMethod.contains(candidate))) return false
         if (isPaymentMethodLine(candidate)) return false

@@ -182,7 +182,23 @@ class LedgerEngineCoreTest {
             null
         }
 
-        override fun enqueueOffline(item: OfflineQueueItem) = synchronized(storeLock) { queue[item.queueId] = item }
+        val receipts = LinkedHashMap<String, Long>()
+        var failNextEnqueueOffline = false
+        override fun enqueueOffline(item: OfflineQueueItem): Boolean = synchronized(storeLock) {
+            if (failNextEnqueueOffline) {
+                failNextEnqueueOffline = false
+                return@synchronized false
+            }
+            queue[item.queueId] = item
+            true
+        }
+        override fun hasIngestReceipt(receiptId: String): Boolean = synchronized(storeLock) {
+            receiptId.isNotBlank() && receiptId in receipts
+        }
+        override fun recordIngestReceipt(receiptId: String, committedAtMs: Long): Boolean = synchronized(storeLock) {
+            if (receiptId.isNotBlank()) receipts[receiptId] = committedAtMs
+            true
+        }
         override fun listOfflineQueue(): List<OfflineQueueItem> = synchronized(storeLock) { queue.values.sortedBy { it.enqueuedAtMs } }
         override fun removeOfflineItem(queueId: String) = synchronized(storeLock) { queue.remove(queueId); Unit }
         override fun addLog(stage: String, message: String, sanitizedSample: String) = synchronized(storeLock) {
@@ -196,7 +212,7 @@ class LedgerEngineCoreTest {
         override fun saveAiConfig(config: AiConfig) = synchronized(storeLock) { this.aiConfig = config }
         override fun getDbSizeBytes(): Long = 4096L
         override fun clearLedgerAndLogs() = synchronized(storeLock) {
-            txs.clear(); sources.clear(); links.clear(); changes.clear(); queue.clear(); logs.clear()
+            txs.clear(); sources.clear(); links.clear(); changes.clear(); queue.clear(); logs.clear(); receipts.clear()
         }
 
         override fun <T> runInTransaction(block: () -> T): T = synchronized(storeLock) { block() }

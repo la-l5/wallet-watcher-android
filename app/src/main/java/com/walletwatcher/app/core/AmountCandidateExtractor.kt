@@ -2,13 +2,21 @@ package com.walletwatcher.app.core
 
 import java.util.Locale
 
+data class ClauseSpan(
+    val text: String,
+    val startOffset: Int,
+    val endOffset: Int
+)
+
 data class CandidateExtractionResult(
     val candidates: List<AmountCandidate>,
     val primaryCandidate: AmountCandidate?,
     val feeCandidate: AmountCandidate?,
     val splitParts: List<AmountCandidate>,
     val settlementCandidate: AmountCandidate?,
-    val ambiguityReason: String?
+    val ambiguityReason: String?,
+    val allowedDecisionClauses: List<String> = emptyList(),
+    val excludedPromoOrPendingClauses: List<String> = emptyList()
 )
 
 object AmountCandidateExtractor {
@@ -23,10 +31,12 @@ object AmountCandidateExtractor {
         Regex("""(?:分|共)\d{1,2}期""")
     )
 
-    // Captures currency-prefixed, suffix-unit, or keyword-led monetary amounts while keeping exact offsets.
+    // Captures currency-prefixed or suffix-unit monetary amounts while keeping exact offsets
+    // and strictly validating thousands groupings (rejecting malformed groups like "12,34" or "1,2345").
+    private val VALID_THOUSANDS_SEGMENT_REGEX = Regex("""^\d{1,3}(?:,\d{3})+$""")
     private val MONEY_SCAN_REGEX = Regex(
-        """(?i)(USD|EUR|GBP|HKD|JPY|RMB|CNY|人民币|美元|欧元|英镑|港币|日元|HK\$|\$|€|£|[¥￥])\s*[+-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(元|美元|欧元|英镑|港币|日元)?""" +
-            """|(?<!\d)[+-]?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)\s*(元|美元|欧元|英镑|港币|日元|(?:USD|EUR|GBP|HKD|JPY|RMB|CNY)(?![A-Za-z]))"""
+        """(?i)(USD|EUR|GBP|HKD|JPY|RMB|CNY|人民币|美元|欧元|英镑|港币|日元|HK\$|\$|€|£|[¥￥])\s*[+-]?\s*(?<!\d)(?<!\d,)((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?!\d)(?!,\d)\s*(元|美元|欧元|英镑|港币|日元)?""" +
+            """|(?<!\d)(?<!\d,)[+-]?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?!\d)(?!,\d)\s*(元|美元|欧元|英镑|港币|日元|(?:USD|EUR|GBP|HKD|JPY|RMB|CNY)(?![A-Za-z]))"""
     )
 
     private val FUNDING_CHANNELS = listOf(
@@ -56,31 +66,103 @@ object AmountCandidateExtractor {
         """(?:明日|明天|次日|即将|将于|预计|后天|下周|下月|次月|下期|\d+天后|\d+小时后|\d+分钟内)[将要会拟自动定期为你您按期预计完成进行于\s\d月日号时分:-]{0,12}(?:扣款|扣除|续费|付款|支付|划扣|代扣|(?:扣收|收取|另收|扣)?(?:手续费|服务费|佣金)(?=$|\s*(?:人民币|CNY|RMB|[¥￥$€£]|\d))|(?:扣收|收取|另收|扣)(?:费用|费)?(?=$|\s*(?:人民币|CNY|RMB|[¥￥$€£]|\d)))"""
     )
 
-    internal fun splitClauses(text: String): List<String> {
-        val out = mutableListOf<String>()
-        val buf = StringBuilder()
-        for (ch in text) {
-            if (ch == '，' || ch == ',' || ch == '。' || ch == ';' || ch == '；' ||
-                ch == '\n' || ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
-                ch == '（' || ch == '(' || ch == '）' || ch == ')'
-            ) {
-                val part = buf.toString().trim()
-                if (part.isNotEmpty()) out.add(part)
-                buf.setLength(0)
-            } else {
-                buf.append(ch)
+    private val LOAN_PROMO_OR_APPROVAL_KEYWORDS = listOf(
+        "具体以审核为准", "以审核为准", "具体以审批为准", "以审批为准",
+        "以最终审核为准", "以实际放款为准", "具体额度以审核为准", "审核通过后放款",
+        "借款额度", "信用额度", "专享额度", "预估额度", "最高可借", "可借额度",
+        "申请借款", "立即借款", "查看额度", "领取额度", "授信额度"
+    )
+
+    private val RESERVE_FUND_PROMO_CO_KEYWORDS = listOf(
+        "约", "审核", "审批", "点击>>", "点击", "额度", "最高", "可借", "申请", "领取", "专享", "预估"
+    )
+
+    private val APPROX_QUOTE_AMOUNT_REGEX = Regex(
+        """约(?!合|折合|折算)\s*(?:人民币|CNY|RMB|[¥￥])?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\s*元"""
+    )
+
+    private val COMPLETED_SETTLEMENT_IN_CLAUSE_KEYWORDS = listOf(
+        "实付", "实际支付", "实际扣款", "已扣款", "已还款", "已支付", "已付款", "扣款成功", "支付成功", "付款成功"
+    )
+
+    internal fun isValidThousandsComma(text: String, commaIndex: Int): Boolean {
+        if (commaIndex <= 0 || commaIndex >= text.length - 1 || text[commaIndex] != ',') return false
+        if (!text[commaIndex - 1].isDigit() || !text[commaIndex + 1].isDigit()) return false
+        var start = commaIndex
+        while (start > 0 && (text[start - 1].isDigit() || text[start - 1] == ',')) {
+            start--
+        }
+        if (start > 0 && text[start - 1] == '.') return false
+        var end = commaIndex + 1
+        while (end < text.length && (text[end].isDigit() || text[end] == ',')) {
+            end++
+        }
+        val seg = text.substring(start, end)
+        return VALID_THOUSANDS_SEGMENT_REGEX.matches(seg)
+    }
+
+    internal fun splitClauseSpans(text: String): List<ClauseSpan> {
+        val out = mutableListOf<ClauseSpan>()
+        var segStart = 0
+        var parenDepth = 0
+
+        fun flush(endIdx: Int) {
+            var s = segStart
+            var e = endIdx
+            while (s < e && text[s].isWhitespace()) s++
+            while (e > s && text[e - 1].isWhitespace()) e--
+            if (s < e) {
+                out.add(ClauseSpan(text.substring(s, e), s, e))
             }
         }
-        val tail = buf.toString().trim()
-        if (tail.isNotEmpty()) out.add(tail)
+
+        for (i in text.indices) {
+            val ch = text[i]
+            when {
+                ch == '（' || ch == '(' -> parenDepth++
+                ch == '）' || ch == ')' -> if (parenDepth > 0) parenDepth--
+                parenDepth == 0 && (
+                    ch == '，' || ch == '。' || ch == ';' || ch == '；' ||
+                        ch == '\n' || ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
+                        (ch == ',' && !isValidThousandsComma(text, i))
+                    ) -> {
+                    flush(i)
+                    segStart = i + 1
+                }
+            }
+        }
+        flush(text.length)
         return out
     }
+
+    internal fun splitClauses(text: String): List<String> = splitClauseSpans(text).map { it.text }
 
     internal fun isPendingOrUpcomingClause(clause: String): Boolean {
         if (PENDING_OR_UPCOMING_KEYWORDS.any { clause.contains(it) }) {
             return true
         }
         return UPCOMING_CHARGE_REGEX.containsMatchIn(clause)
+    }
+
+    internal fun isLoanPromoOrUnverifiedQuoteClause(clause: String): Boolean {
+        val trimmed = clause.trim()
+        if (trimmed.isEmpty()) return false
+        if (LOAN_PROMO_OR_APPROVAL_KEYWORDS.any { trimmed.contains(it) }) {
+            return true
+        }
+        if (trimmed.contains("备用金") && RESERVE_FUND_PROMO_CO_KEYWORDS.any { trimmed.contains(it) }) {
+            return true
+        }
+        if (APPROX_QUOTE_AMOUNT_REGEX.containsMatchIn(trimmed) &&
+            COMPLETED_SETTLEMENT_IN_CLAUSE_KEYWORDS.none { trimmed.contains(it) }
+        ) {
+            return true
+        }
+        return false
+    }
+
+    internal fun isExcludedDecisionClause(clause: String): Boolean {
+        return isPendingOrUpcomingClause(clause) || isLoanPromoOrUnverifiedQuoteClause(clause)
     }
 
     private val NON_BOOKABLE_ROLES = setOf(
@@ -94,6 +176,17 @@ object AmountCandidateExtractor {
 
     fun extract(text: String): CandidateExtractionResult {
         val masked = maskNonMoneySpansPreservingOffsets(text)
+        val clauseSpans = splitClauseSpans(text)
+        val allowedDecisionClauses = mutableListOf<String>()
+        val excludedPromoOrPendingClauses = mutableListOf<String>()
+        for (span in clauseSpans) {
+            if (isExcludedDecisionClause(span.text)) {
+                excludedPromoOrPendingClauses.add(span.text)
+            } else {
+                allowedDecisionClauses.add(span.text)
+            }
+        }
+
         val rawCandidates = mutableListOf<AmountCandidate>()
         var nextIndex = 1
 
@@ -125,6 +218,15 @@ object AmountCandidateExtractor {
             val nearBefore = text.substring(maxOf(0, start - 14), start)
             val afterClause = text.substring(end, minOf(text.length, end + 12))
 
+            // Exclude unverified loan-promo / approval-pending / approximate-quote clauses before candidate emission
+            // (preserving legitimate foreign-currency estimated RMB conversion clauses).
+            val hostSpan = clauseSpans.firstOrNull { start >= it.startOffset && end <= it.endOffset }
+            if (isLoanPromoOrUnverifiedQuoteClause(fullClause) ||
+                (hostSpan != null && isLoanPromoOrUnverifiedQuoteClause(hostSpan.text))
+            ) {
+                continue
+            }
+
             val (role, isEstimated, fundingHint) = classifyRole(
                 beforeClause = beforeClause,
                 fullClause = fullClause,
@@ -151,7 +253,12 @@ object AmountCandidateExtractor {
         }
 
         val refined = refineSplitAndOrderRoles(text, rawCandidates)
-        return selectCandidates(text, refined)
+        return selectCandidates(
+            text = text,
+            candidates = refined,
+            allowedDecisionClauses = allowedDecisionClauses,
+            excludedPromoOrPendingClauses = excludedPromoOrPendingClauses
+        )
     }
 
     private fun maskNonMoneySpansPreservingOffsets(text: String): String {
@@ -171,8 +278,11 @@ object AmountCandidateExtractor {
         var closedParens = 0
         while (i >= 0) {
             val ch = text[i]
-            if (ch == '，' || ch == ',' || ch == '。' || ch == ';' || ch == '；' ||
-                ch == '\n' || ch == '＋' || ch == '+' || ch == '!' || ch == '！' || ch == '?' || ch == '？'
+            if (closedParens == 0 && (
+                    ch == '，' || ch == '。' || ch == ';' || ch == '；' ||
+                        ch == '\n' || ch == '＋' || ch == '+' || ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
+                        (ch == ',' && !isValidThousandsComma(text, i))
+                    )
             ) {
                 return i + 1
             }
@@ -192,11 +302,22 @@ object AmountCandidateExtractor {
 
     private fun findClauseEnd(text: String, pos: Int): Int {
         var i = pos
+        var openParens = 0
         while (i < text.length) {
             val ch = text[i]
-            if (ch == '，' || ch == ',' || ch == '。' || ch == ';' || ch == '；' ||
-                ch == '\n' || ch == '＋' || ch == '+' || ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
-                ch == '（' || ch == '(' || ch == '）' || ch == ')'
+            if (ch == '（' || ch == '(') {
+                openParens++
+            } else if (ch == '）' || ch == ')') {
+                if (openParens > 0) {
+                    openParens--
+                } else {
+                    return i
+                }
+            } else if (openParens == 0 && (
+                    ch == '，' || ch == '。' || ch == ';' || ch == '；' ||
+                        ch == '\n' || ch == '＋' || ch == '+' || ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
+                        (ch == ',' && !isValidThousandsComma(text, i))
+                    )
             ) {
                 return i
             }
@@ -355,9 +476,23 @@ object AmountCandidateExtractor {
         }
     }
 
-    private fun selectCandidates(text: String, candidates: List<AmountCandidate>): CandidateExtractionResult {
+    private fun selectCandidates(
+        text: String,
+        candidates: List<AmountCandidate>,
+        allowedDecisionClauses: List<String>,
+        excludedPromoOrPendingClauses: List<String>
+    ): CandidateExtractionResult {
         if (candidates.isEmpty()) {
-            return CandidateExtractionResult(emptyList(), null, null, emptyList(), null, null)
+            return CandidateExtractionResult(
+                candidates = emptyList(),
+                primaryCandidate = null,
+                feeCandidate = null,
+                splitParts = emptyList(),
+                settlementCandidate = null,
+                ambiguityReason = null,
+                allowedDecisionClauses = allowedDecisionClauses,
+                excludedPromoOrPendingClauses = excludedPromoOrPendingClauses
+            )
         }
 
         val feeCandidate = candidates.firstOrNull { it.role == AmountRole.FEE }
@@ -421,7 +556,9 @@ object AmountCandidateExtractor {
             feeCandidate = feeCandidate,
             splitParts = validSplits,
             settlementCandidate = settlement,
-            ambiguityReason = ambiguityReason
+            ambiguityReason = ambiguityReason,
+            allowedDecisionClauses = allowedDecisionClauses,
+            excludedPromoOrPendingClauses = excludedPromoOrPendingClauses
         )
     }
 }

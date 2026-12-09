@@ -71,7 +71,11 @@ object AiClient {
 {"direction":"EXPENSE|INCOME|REFUND|REIMBURSEMENT_OFFSET|INTERNAL_TRANSFER|IGNORED","selected_candidate_id":"c1","merchant":"","item_summary":"","category":"","payment_method":"","needs_review":false,"reasoning":""}"""
 
     private val categoryRules: List<Pair<String, List<String>>> = listOf(
-        "餐饮" to listOf("瑞幸", "星巴克", "蜜雪冰城", "喜茶", "霸王茶姬", "美团外卖", "饿了么", "麦当劳", "肯德基", "海底捞", "餐厅", "餐饮", "咖啡", "奶茶", "烧烤", "拉面", "食堂", "便利店", "罗森", "全家", "7-11"),
+        "餐饮" to listOf(
+            "瑞幸", "星巴克", "蜜雪冰城", "喜茶", "霸王茶姬", "美团外卖", "饿了么", "麦当劳", "肯德基", "海底捞",
+            "餐厅", "餐饮", "咖啡", "奶茶", "烧烤", "拉面", "食堂", "便利店", "罗森", "全家", "7-11", "7-Eleven",
+            "小吃", "沙县", "快餐", "面馆", "粉面", "饭店", "火锅", "烤肉", "烘焙", "茶饮", "饮品"
+        ),
         "交通" to listOf("地铁", "公交", "乘车码", "滴滴", "高德打车", "哈啰", "青桔", "美团单车", "12306", "中石油", "中石化", "加油", "高速", "ETC", "停车"),
         "购物" to listOf("淘宝", "天猫", "拼多多", "京东", "抖音电商", "唯品会", "山姆", "盒马", "超市", "优衣库", "迪卡侬", "苹果", "Apple", "数码", "购机"),
         "娱乐订阅" to listOf("腾讯视频", "爱奇艺", "网易云", "QQ音乐", "B站", "哔哩哔哩", "WPS", "iCloud", "会员", "续费", "Steam", "游戏", "电影", "猫眼"),
@@ -92,12 +96,20 @@ object AiClient {
     private const val BRANCH_PAREN_OPT = """(?:(?:\((?![^)\n]*$NON_BRANCH_PAREN_GUARD)[^\s，。,;；()（）¥￥\n]{1,18}\))|(?:（(?![^）\n]*$NON_BRANCH_PAREN_GUARD)[^\s，。,;；()（）¥￥\n]{1,18}）))?"""
 
     private val merchantPatterns = listOf(
-        Regex("""(?:(?<!外部)商户|收款方|交易对方|对方|收款商户)[：:\s]*([^\s，。,;；()（）¥￥0-9]{2,24}$BRANCH_PAREN_OPT)"""),
+        // Explicit labeled fields: allow digits/hyphens/branch numbers (guarded by isValidExtractedMerchant)
+        Regex("""(?:(?<!外部)商户|收款方|交易对方|对方|收款商户)[：:\s]*([^\s，。,;；()（）¥￥]{2,28}$BRANCH_PAREN_OPT)"""),
         Regex("""付款给([^\s，。,;；()（）¥￥0-9]{2,16}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|消费|第三方存管|转出|转入|扣款|充值|垫付|$)"""),
+        // Scoped widening for bank/wallet "向<商户><动词><金额>" clauses: allows digits like "016店" / "7-Eleven" / "85度C"
+        // ONLY when the verb is followed by an independent monetary amount in the same clause.
+        Regex("""向(?!(?:你|您)(?:付款|转账|支付|实付|消费|支出|转出|转入|扣款|发来|推荐|分享|发送))([^\s，。,;；()（）¥￥]{2,28}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|实付|消费|支出|第三方存管|转出|转入|扣款|话费充值|充值|AA|垫付)(?=[^，。;；\n]{0,12}(?:人民币|CNY|RMB|USD|EUR|GBP|HKD|JPY|HK\$|[¥￥$€£]|\d+(?:,\d{3})*(?:\.\d{1,2})?\s*元))"""),
         Regex("""向(?!(?:你|您)(?:付款|转账|支付|实付|消费|支出|转出|转入|扣款|发来|推荐|分享|发送))([^\s，。,;；()（）¥￥0-9]{2,28}?$BRANCH_PAREN_OPT)(?:付款|转账|支付|实付|消费|支出|第三方存管|转出|转入|扣款|话费充值|充值|AA|垫付)"""),
         Regex("""消费[，,\s]*([^\s，。,;；¥￥0-9]{2,16})"""),
         Regex("""来自([^\s，。,;；]{2,16})的"""),
         Regex("""([^\s，。,;；]{2,14}?)(?:自动扣款|免密扣款|先用后付|扣款)""")
+    )
+
+    private val invalidMerchantTokenRegex = Regex(
+        """^\d+(?:\.\d+)?$|^(?:尾号|卡号|账户|您账户|贵账户|储蓄卡|信用卡|借记卡).*|\d{8,}|\d{1,2}月\d{1,2}日|\d{4}[-/年]\d{1,2}|\d{1,2}:\d{2}|\d+(?:\.\d{1,2})?元|(?:可用余额|账户余额|当前余额|余额)"""
     )
 
     private val receivedMoneyCueRegex = Regex("""(?:已)?收到\s*(?:转账|收款|付款|退款|红包|一笔|来自|[\d¥￥])""")
@@ -309,7 +321,7 @@ object AiClient {
         payload: MergedPayload,
         creditRepaymentPolicy: CreditRepaymentPolicy = CreditRepaymentPolicy.IGNORE_AS_INTERNAL
     ): AiParseResult {
-        val text = payload.sanitizedText
+        val text = payload.decisionTextForHints.ifBlank { payload.sanitizedText }
         val amountMinor = payload.amountMinor ?: 0L
         val currency = payload.currency
         val scale = payload.scale
@@ -511,18 +523,27 @@ object AiClient {
 
     internal fun extractMerchant(text: String): String {
         for (pat in merchantPatterns) {
-            val m = pat.find(text) ?: continue
-            var candidate = cleanExtractedMerchantCandidate(m.groupValues[1])
-            candidate = acquirerPrefixRegex.replace(candidate, "").trim()
-            candidate = trailingVerbRegex.replace(candidate, "").trim()
-            if (candidate.length >= 2 && candidate !in GENERIC_GATEWAY_MERCHANTS) {
-                return candidate
+            for (m in pat.findAll(text)) {
+                var candidate = cleanExtractedMerchantCandidate(m.groupValues[1])
+                candidate = acquirerPrefixRegex.replace(candidate, "").trim()
+                candidate = trailingVerbRegex.replace(candidate, "").trim()
+                if (isValidExtractedMerchant(candidate)) {
+                    return candidate
+                }
             }
         }
         for (kw in knownMerchants) {
             if (text.contains(kw)) return kw
         }
         return "未知商户"
+    }
+
+    private fun isValidExtractedMerchant(candidate: String): Boolean {
+        if (candidate.length < 2 || candidate.length > 32) return false
+        if (candidate in GENERIC_GATEWAY_MERCHANTS) return false
+        if (invalidMerchantTokenRegex.containsMatchIn(candidate)) return false
+        if (!candidate.any { it.isLetter() || it in '\u4E00'..'\u9FFF' }) return false
+        return true
     }
 
     private fun cleanExtractedMerchantCandidate(raw: String): String {

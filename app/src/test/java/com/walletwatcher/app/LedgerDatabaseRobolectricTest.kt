@@ -14,6 +14,11 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -623,6 +628,166 @@ class LedgerDatabaseRobolectricTest {
         } finally {
             srcDb.close()
             dstDb.close()
+        }
+    }
+
+    @Test
+    fun realSqliteCloseReopenPreservesQueueReceiptAndClearsOnWipe() {
+        val dbName = freshDbName("b16_crash_reopen")
+        var now = 1_765_300_000_000L
+        val db1 = LedgerDatabase(context, dbName)
+        val sms = RawNotification(
+            appPackage = "com.hihonor.mms",
+            appName = "短信",
+            sourceType = "sms",
+            title = "建设银行",
+            content = "【建设银行】您账户7742于12月8日21:00向支付宝-合成商店02支出36.00元,可用余额264.00元。",
+            timestampMs = now,
+            notificationId = "sqlite-crash-1",
+            observationReceiptId = "rcpt-sqlite-001"
+        )
+        try {
+            val engine1 = LedgerEngine(store = db1, dedupWindowMs = 10_000L, nowProvider = { now }, forceLocalOnly = true)
+            assertEquals(IngestAck.DURABLE, engine1.ingestNotification(sms, deferOnRestore = false))
+            assertTrue(db1.hasIngestReceipt("rcpt-sqlite-001"))
+            assertEquals(1, db1.listOfflineQueue().size)
+        } finally {
+            db1.close()
+        }
+
+        // Reopen real SQLite DB simulating cold restart after crash
+        val db2 = LedgerDatabase(context, dbName)
+        try {
+            now += 15_000L
+            val engine2 = LedgerEngine(store = db2, dedupWindowMs = 10_000L, nowProvider = { now }, forceLocalOnly = true)
+            assertTrue("Persisted ingest receipt must survive SQLite close/reopen", db2.hasIngestReceipt("rcpt-sqlite-001"))
+            assertEquals(1, engine2.replayOfflineQueue())
+            assertEquals(1, db2.listTransactions().size)
+            assertEquals(3600L, db2.listTransactions().single().amountMinor)
+
+            // Retrying the same observationReceiptId after queue item moved to ledger must be idempotent
+            assertEquals(IngestAck.DURABLE, engine2.ingestNotification(sms, deferOnRestore = false))
+            engine2.flushExpired(forceAll = true, nowMs = now + 20_000L)
+            assertEquals(1, db2.listTransactions().size)
+
+            // clearAllData must wipe persisted ingest receipts
+            engine2.clearAllData()
+            assertFalse("clearAllData must invalidate persisted ingest receipts", db2.hasIngestReceipt("rcpt-sqlite-001"))
+        } finally {
+            db2.close()
+        }
+    }
+
+    @Test
+    fun realSqliteAuditLogAbortTriggerReturnsFailedRetainsCountAndPersistsExactlyOnceAfterRemoval() {
+        val db = LedgerDatabase(context, freshDbName("b16_gap_trigger"))
+        val exec = Executors.newSingleThreadScheduledExecutor()
+        try {
+            val now = 1_765_310_000_000L
+            val engine = LedgerEngine(store = db, dedupWindowMs = 1_000L, nowProvider = { now }, forceLocalOnly = true)
+
+            // Inject real SQLite BEFORE INSERT trigger aborting ONLY NOTIFY_GAP writes
+            db.writableDatabase.execSQL(
+                """
+                CREATE TRIGGER trg_inject_notify_gap_fail
+                BEFORE INSERT ON audit_logs
+                WHEN NEW.stage = 'NOTIFY_GAP'
+                BEGIN
+                    SELECT RAISE(ABORT, 'inject');
+                END
+                """.trimIndent()
+            )
+
+            // 1. Direct addLogStrict throws real SQLite error and engine translates it to IngestAck.FAILED
+            assertThrows(android.database.SQLException::class.java) {
+                db.addLogStrict("NOTIFY_GAP", "direct-trigger-probe")
+            }
+            assertEquals(
+                IngestAck.FAILED,
+                engine.recordNotificationOverflowGap(
+                    reason = "DIRECT_PROBE",
+                    droppedCount = 1,
+                    expectedClearEpoch = engine.currentRestoreGateState().clearEpoch
+                )
+            )
+            assertTrue("Aborted write must leave zero NOTIFY_GAP rows in SQLite", db.listLogs(limit = 50).none { it.stage == "NOTIFY_GAP" })
+
+            // 2. Coordinator retries FAILED writes while retaining exact dropped count (2)
+            val failedAttempts = AtomicInteger(0)
+            val observedCounts = CopyOnWriteArrayList<Int>()
+            val durableLatch = CountDownLatch(1)
+            val coord = NotificationDeliveryCoordinator(
+                ingestFn = { raw, defer, ep -> engine.ingestNotification(raw, deferOnRestore = defer, expectedClearEpoch = ep) },
+                gateStateProvider = { engine.currentRestoreGateState() },
+                addGateListener = { l -> engine.addRestoreGateListener(l) },
+                removeGateListener = { l -> engine.removeRestoreGateListener(l) },
+                nowProvider = { now },
+                maxPendingDeliveries = 1,
+                maxQueuedBacklog = 1,
+                gapLogCooldownMs = 30L,
+                onOverflowGap = { reason, count, expectedClearEpoch ->
+                    observedCounts.add(count)
+                    val ack = engine.recordNotificationOverflowGap(reason, count, expectedClearEpoch)
+                    if (ack == IngestAck.FAILED) {
+                        failedAttempts.incrementAndGet()
+                    } else if (ack == IngestAck.DURABLE) {
+                        durableLatch.countDown()
+                    }
+                    ack
+                },
+                executor = exec
+            )
+            coord.onListenerConnected()
+
+            val blockerEntered = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            exec.execute {
+                blockerEntered.countDown()
+                releaseBlocker.await(3, TimeUnit.SECONDS)
+            }
+            assertTrue(blockerEntered.await(3, TimeUnit.SECONDS))
+
+            for (k in 1..3) {
+                coord.submitPosted(
+                    NotificationDeliveryCoordinator.PostedNotificationEvent(
+                        profileKey = "0",
+                        appPackage = "com.hihonor.mms",
+                        appName = "短信",
+                        notifKey = "sqlite-gap-trig-$k",
+                        title = "建设银行",
+                        content = "【建设银行】您账户7742向支付宝-触发器测试店${k}支出${10 + k}.00元，可用余额${400 - k * 15}.00元。",
+                        timestampMs = now + k * 100L,
+                        sourceType = "sms",
+                        isGroupSummary = false,
+                        textLines = emptyList()
+                    )
+                )
+            }
+            assertEquals(1, coord.queuedBacklogUnitsForTest())
+            assertEquals(2, coord.pendingGapCountForTest())
+
+            releaseBlocker.countDown()
+            val retryDeadline = System.currentTimeMillis() + 3_000L
+            while (failedAttempts.get() < 2 && System.currentTimeMillis() < retryDeadline) {
+                Thread.sleep(15L)
+            }
+            assertTrue("Coordinator must retry after real SQLite trigger FAILED", failedAttempts.get() >= 2)
+            assertTrue("Every retry must preserve exact dropped count=2", observedCounts.all { it == 2 })
+            assertTrue("SQLite must still contain zero NOTIFY_GAP while trigger is active", db.listLogs(limit = 50).none { it.stage == "NOTIFY_GAP" })
+
+            // 3. Remove trigger -> next coordinator retry persists EXACTLY 1 NOTIFY_GAP row with count=2
+            db.writableDatabase.execSQL("DROP TRIGGER trg_inject_notify_gap_fail")
+            assertTrue("Coordinator must persist NOTIFY_GAP once trigger is dropped", durableLatch.await(3, TimeUnit.SECONDS))
+            Thread.sleep(80L)
+
+            assertEquals(0, coord.pendingGapCountForTest())
+            val gapLogs = db.listLogs(limit = 50).filter { it.stage == "NOTIFY_GAP" }
+            assertEquals("SQLite must contain EXACTLY 1 NOTIFY_GAP row after recovery", 1, gapLogs.size)
+            assertTrue("Persisted SQLite row must carry BACKLOG_SATURATED", gapLogs.single().message.contains("BACKLOG_SATURATED"))
+            assertTrue("Persisted SQLite row must carry exact count 2", gapLogs.single().message.contains("2 条"))
+        } finally {
+            exec.shutdownNow()
+            db.close()
         }
     }
 }

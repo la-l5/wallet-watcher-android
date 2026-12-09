@@ -284,7 +284,7 @@ class DiagnosticLogBuffer(
             "EXTERNAL_INTAKE", "EXTERNAL_INTAKE_IGNORED",
             "WECHAT_LINK_DETECTED", "WECHAT_LINK_CONFIRMED", "WECHAT_LINK_CANCELLED", "WECHAT_LINK_DOWNLOAD",
             "COMMIT", "UNDO", "EDIT", "IGNORE", "RESCUE", "MERGE", "SPLIT", "EXPORT",
-            "SCAN", "INGEST", "SKIP", "REJECT", "OPEN_SETTINGS"
+            "SCAN", "INGEST", "SKIP", "REJECT", "OPEN_SETTINGS", "SMS_REPOST_SHAPE", "OVERFLOW_GAP"
         )
 
         private val ALLOWED_SNIFF_KINDS = setOf("IMAGE", "BILL_ARCHIVE_OR_TABLE", "UNSUPPORTED")
@@ -325,10 +325,13 @@ class DiagnosticLogBuffer(
         private val ALLOWED_EVIDENCE_STATES = setOf(
             "NO_ACTIVE_WINDOW", "NONE", "TRUSTED", "OTHER_UI", "BLOCKED_UI", "STALE_SESSION"
         )
+        private val ALLOWED_SMS_KEY_SHAPES = setOf("SAME_KEY", "SUMMARY_LEAF", "DISTINCT_KEY")
+        private val ALLOWED_SMS_WHEN_SHAPES = setOf("WHEN_EQ", "WHEN_DIFF", "WHEN_MISSING")
+        private val ALLOWED_SMS_GROUP_SHAPES = setOf("GROUP_EQ", "GROUP_DIFF", "GROUP_NONE")
 
         private val BOUNDED_INT_KEYS = setOf(
             "uriCount", "truncated", "rejected", "mergedCount", "elapsedMs",
-            "candidateCount", "revision", "sourceCount", "visitedNodes", "textCount"
+            "candidateCount", "revision", "sourceCount", "visitedNodes", "textCount", "droppedCount"
         )
 
         private val AUDIT_STAGE_TEMPLATES: Map<String, String> = mapOf(
@@ -343,6 +346,11 @@ class DiagnosticLogBuffer(
             "OFFLINE_REPLAY" to "offline_queue_replayed",
             "SPLIT_LINK" to "split_funding_linked",
             "CROSS_CHANNEL_REVIEW" to "cross_channel_review_flagged",
+            "SAME_CHANNEL_REPOST_REVIEW" to "same_channel_repost_review_flagged",
+            "AUTO_MERGE" to "high_confidence_auto_merged",
+            "SPLIT_BLOCKED" to "split_blocked_post_merge_modified",
+            "AI_GATE_PAUSED" to "ai_gatekeeper_auth_paused",
+            "NOTIFY_GAP" to "notification_overflow_gap",
             "MIRROR" to "mirror_transfer_netted",
             "MIRROR_NETTING" to "mirror_transfer_netted",
             "RECORD" to "transaction_recorded",
@@ -479,6 +487,9 @@ class DiagnosticLogBuffer(
                 "eventKind" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_EVENT_KINDS } ?: "UNKNOWN"
                 "winIdState" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_WIN_ID_STATES } ?: "UNKNOWN_ID"
                 "evidenceState" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_EVIDENCE_STATES } ?: "NONE"
+                "keyShape" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_SMS_KEY_SHAPES } ?: "DISTINCT_KEY"
+                "whenShape" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_SMS_WHEN_SHAPES } ?: "WHEN_MISSING"
+                "groupShape" -> raw.uppercase(Locale.US).takeIf { it in ALLOWED_SMS_GROUP_SHAPES } ?: "GROUP_NONE"
                 else -> null
             }
         }

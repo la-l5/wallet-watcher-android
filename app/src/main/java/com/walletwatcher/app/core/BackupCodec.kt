@@ -575,6 +575,9 @@ object BackupCodec {
             put("sources", JSONArray().apply { for (s in p.sources) put(sourceToJson(s)) })
             put("merchantHintOverride", p.merchantHintOverride ?: JSONObject.NULL)
             put("localItemHint", p.localItemHint ?: JSONObject.NULL)
+            if (p.decisionTextForHints.isNotBlank()) {
+                put("decisionTextForHints", p.decisionTextForHints)
+            }
         }
     }
 
@@ -617,7 +620,8 @@ object BackupCodec {
             deepLinkLabel = obj.optString("deepLinkLabel", ""),
             sources = sources,
             merchantHintOverride = if (obj.isNull("merchantHintOverride")) null else obj.optString("merchantHintOverride").ifBlank { null },
-            localItemHint = if (obj.isNull("localItemHint")) null else obj.optString("localItemHint").ifBlank { null }
+            localItemHint = if (obj.isNull("localItemHint")) null else obj.optString("localItemHint").ifBlank { null },
+            decisionTextForHints = if (obj.isNull("decisionTextForHints")) "" else obj.optString("decisionTextForHints", "")
         )
         val authId = if (forceStripCloudAuth || obj.isNull("autoGateAuthId") || !obj.has("autoGateAuthId")) {
             null

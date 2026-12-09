@@ -40,7 +40,8 @@ class LedgerEngine(
         UserProfile,
         () -> Boolean,
         ((() -> Unit) -> Unit)?
-    ) -> GatekeeperResult = DeepSeekGatekeeperClient::evaluateForQueue
+    ) -> GatekeeperResult = DeepSeekGatekeeperClient::evaluateForQueue,
+    private val diagnosticLogs: DiagnosticLogBuffer? = null
 ) {
     private sealed class DeferredEvent {
         data class Notif(val raw: RawNotification) : DeferredEvent()
@@ -49,13 +50,38 @@ class LedgerEngine(
 
     private sealed class MergeBoundaryLookup {
         data class ExactMatch(
+            val boundaryOpId: String,
+            val parentBoundaryOpId: String?,
             val prevPrimary: Transaction,
             val prevIncoming: Transaction,
-            val restoredLinks: List<TransactionSourceLink>
+            val restoredLinks: List<TransactionSourceLink>,
+            val expectedIncomingStatus: String, // "ABSENT" or "REVERTED"
+            val expectedIncomingRev: Int?
         ) : MergeBoundaryLookup()
         object PostMergeModified : MergeBoundaryLookup()
         object NoBoundaryMerge : MergeBoundaryLookup()
     }
+
+    private data class CausalBoundaryAuth(
+        val boundaryOpId: String,
+        val parentBoundaryOpId: String?,
+        val primaryTxId: String,
+        val incomingTxId: String,
+        val authorizedPrimaryRev: Int,
+        val expectedIncomingStatus: String,
+        val expectedIncomingRev: Int?,
+        val mergeChange: TransactionChange,
+        val mergeInverse: JSONObject
+    )
+
+    private data class SingleBankSourceEvidence(
+        val source: TransactionSource,
+        val role: ChannelRole,
+        val canonicalBank: String,
+        val cardTail: String,
+        val eventTimeMs: Long,
+        val balanceMinor: Long?
+    )
 
     private enum class BackfillResult {
         ALREADY_EXISTS,
@@ -70,6 +96,23 @@ class LedgerEngine(
         val normTitle: String,
         val normContent: String
     )
+
+    private data class RecentSmsShapeMeta(
+        val appPackage: String,
+        val notificationId: String,
+        val fromSummary: Boolean,
+        val notifWhenMs: Long,
+        val notifGroupKeyHash: String,
+        val amountMinor: Long?,
+        val currency: String,
+        val observedAtMs: Long
+    )
+
+    private enum class BufferEnqueueOutcome {
+        FILTERED,
+        DURABLE,
+        FAILED
+    }
 
     private class QueueLease(val queueId: String) {
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -94,14 +137,42 @@ class LedgerEngine(
     private val finalizeLock = Any()
     private val bufferLock = Any()
     private val ledgerEpoch = java.util.concurrent.atomic.AtomicLong(1L)
+    private val summaryUnpackSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private val activeQueueLeases = java.util.concurrent.ConcurrentHashMap<String, QueueLease>()
     private val buffers = LinkedHashMap<String, BufferedGroup>()
     private val delivered = LinkedHashMap<Pair<String, String>, Pair<Long, Pair<String, String>>>()
     private val smsExactDedupCache = LinkedHashMap<SmsExactDedupKey, Long>()
+    private val recentSmsShapeCache = ArrayDeque<RecentSmsShapeMeta>()
+    private var lastSmsShapeDiagAtMs: Long = Long.MIN_VALUE / 2
+    private var smsShapeDiagCount: Int = 0
     private val deferredDuringRestore = mutableListOf<DeferredEvent>()
     private val changeListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val restoreGateListeners = CopyOnWriteArrayList<(RestoreGateState) -> Unit>()
+    @Volatile
+    private var restoreGateState: RestoreGateState = RestoreGateState(open = true, gateSeq = 1L, clearEpoch = 1L)
 
     fun currentLedgerEpoch(): Long = ledgerEpoch.get()
+
+    fun currentRestoreGateState(): RestoreGateState = synchronized(bufferLock) { restoreGateState }
+
+    /**
+     * Subscribes to replayable restore gate transitions and immediately returns the current
+     * [RestoreGateState] so callers can close the race between DEFERRED and listener registration.
+     */
+    fun addRestoreGateListener(listener: (RestoreGateState) -> Unit): RestoreGateState {
+        restoreGateListeners.add(listener)
+        return currentRestoreGateState()
+    }
+
+    fun removeRestoreGateListener(listener: (RestoreGateState) -> Unit) {
+        restoreGateListeners.remove(listener)
+    }
+
+    private fun publishRestoreGateState(state: RestoreGateState) {
+        for (l in restoreGateListeners) {
+            runCatching { l(state) }
+        }
+    }
 
     fun abortAllQueueGatekeeperCalls() {
         for (lease in activeQueueLeases.values.toList()) {
@@ -166,13 +237,19 @@ class LedgerEngine(
         synchronized(restoreBarrierLock) {
             // 1. Atomically close the restore gate and advance ledgerEpoch under finalizeLock -> bufferLock
             //    so no concurrent queue snapshot can observe the new epoch with pre-restore items.
+            val closedGateState: RestoreGateState
             synchronized(finalizeLock) {
-                synchronized(bufferLock) {
+                closedGateState = synchronized(bufferLock) {
                     restoring = true
+                    val next = restoreGateState.copy(open = false, gateSeq = restoreGateState.gateSeq + 1L)
+                    restoreGateState = next
+                    next
                 }
                 ledgerEpoch.incrementAndGet()
             }
+            publishRestoreGateState(closedGateState)
             var capturedDeferred: List<DeferredEvent> = emptyList()
+            var reopenedGateState: RestoreGateState? = null
             try {
                 // 2. Abort all in-flight queue gatekeeper HTTP calls OUTSIDE queue locks while restoring remains true.
                 abortAllQueueGatekeeperCalls()
@@ -185,6 +262,7 @@ class LedgerEngine(
                                 buffers.clear()
                                 delivered.clear()
                                 smsExactDedupCache.clear()
+                                recentSmsShapeCache.clear()
                             }
                             profile = store.loadProfile()
                             aiConfig = effectiveAiConfig(store.loadAiConfig())
@@ -195,6 +273,9 @@ class LedgerEngine(
                         } finally {
                             synchronized(bufferLock) {
                                 restoring = false
+                                val next = restoreGateState.copy(open = true, gateSeq = restoreGateState.gateSeq + 1L)
+                                restoreGateState = next
+                                reopenedGateState = next
                                 capturedDeferred = deferredDuringRestore.toList()
                                 deferredDuringRestore.clear()
                             }
@@ -207,6 +288,9 @@ class LedgerEngine(
                     synchronized(bufferLock) {
                         if (restoring) {
                             restoring = false
+                            val next = restoreGateState.copy(open = true, gateSeq = restoreGateState.gateSeq + 1L)
+                            restoreGateState = next
+                            reopenedGateState = next
                             capturedDeferred = deferredDuringRestore.toList()
                             deferredDuringRestore.clear()
                         }
@@ -214,13 +298,20 @@ class LedgerEngine(
                 }
             }
             pendingAfterRestore = capturedDeferred
+            reopenedGateState?.let { publishRestoreGateState(it) }
         }
         var failedReplays = 0
         var lastReplayError: String? = null
         for (ev in pendingAfterRestore) {
             val replayRes = runCatching {
                 when (ev) {
-                    is DeferredEvent.Notif -> ingestNotification(ev.raw)
+                    is DeferredEvent.Notif -> {
+                        val ack = ingestNotification(ev.raw, deferOnRestore = false)
+                        if (ack == IngestAck.FAILED || ack == IngestAck.DEFERRED) {
+                            failedReplays++
+                            lastReplayError = "IngestAck.${ack.name}"
+                        }
+                    }
                     is DeferredEvent.Screen -> ingestScreenCapture(ev.capture)
                 }
             }
@@ -243,30 +334,103 @@ class LedgerEngine(
         return result as T
     }
 
-    fun ingestNotification(notif: RawNotification) {
-        synchronized(bufferLock) {
-            if (restoring) {
-                deferredDuringRestore.add(DeferredEvent.Notif(notif))
-                return
+    /**
+     * Atomically verifies [expectedClearEpoch] and restore gate status under the same
+     * `finalizeLock -> bufferLock` boundary shared by [clearAllData] and [withRestoreBarrier],
+     * then strictly persists a visible `NOTIFY_GAP` audit entry.
+     */
+    fun recordNotificationOverflowGap(
+        reason: String,
+        droppedCount: Int,
+        expectedClearEpoch: Long
+    ): IngestAck {
+        if (droppedCount <= 0) return IngestAck.FILTERED
+        val fastReject: IngestAck? = synchronized(bufferLock) {
+            when {
+                restoreGateState.clearEpoch != expectedClearEpoch -> IngestAck.STALE_EPOCH
+                !restoreGateState.open || restoring -> IngestAck.DEFERRED
+                else -> null
             }
         }
+        if (fastReject != null) return fastReject
+        return synchronized(finalizeLock) {
+            val gate = synchronized(bufferLock) { restoreGateState }
+            if (gate.clearEpoch != expectedClearEpoch) {
+                return@synchronized IngestAck.STALE_EPOCH
+            }
+            if (!gate.open || restoring) {
+                return@synchronized IngestAck.DEFERRED
+            }
+            val written = runCatching {
+                store.addLogStrict(
+                    "NOTIFY_GAP",
+                    "通知处理队列已满（$reason），可能有 $droppedCount 条通知未能入队，请稍后核对账单"
+                )
+            }.getOrDefault(false)
+            if (written) IngestAck.DURABLE else IngestAck.FAILED
+        }
+    }
+
+    fun ingestNotification(
+        notif: RawNotification,
+        deferOnRestore: Boolean = true,
+        expectedClearEpoch: Long? = null
+    ): IngestAck {
+        val entryGate: IngestAck? = synchronized(bufferLock) {
+            if (expectedClearEpoch != null && restoreGateState.clearEpoch != expectedClearEpoch) {
+                IngestAck.STALE_EPOCH
+            } else if (restoring) {
+                if (deferOnRestore) {
+                    deferredDuringRestore.add(DeferredEvent.Notif(notif))
+                }
+                IngestAck.DEFERRED
+            } else {
+                null
+            }
+        }
+        if (entryGate != null) return entryGate
+
         if (notif.isGroupSummary && notif.subMessages.isNotEmpty()) {
-            store.addLog("UNPACK", "展开折叠通知（${notif.appName}，共 ${notif.subMessages.size} 条子消息）")
+            runCatching {
+                store.addLog("UNPACK", "展开折叠通知（${notif.appName}，共 ${notif.subMessages.size} 条子消息）")
+            }
+            val batchSeq = summaryUnpackSeq.incrementAndGet()
+            var anyStale = false
+            var anyDeferred = false
+            var anyFailed = false
+            var anyDurable = false
             notif.subMessages.forEachIndexed { idx, line ->
-                ingestSingle(
+                val subReceiptId = notif.observationReceiptId?.takeIf { it.isNotBlank() }?.let { "$it#$idx" }
+                val subAck = ingestSingle(
                     notif.copy(
                         content = line,
                         timestampMs = notif.timestampMs + idx * 50L,
                         isGroupSummary = false,
                         subMessages = emptyList(),
                         fromSummary = true,
-                        notificationId = notif.notificationId + "/" + idx
-                    )
+                        notificationId = "${notif.notificationId}#b$batchSeq/$idx",
+                        observationReceiptId = subReceiptId
+                    ),
+                    deferOnRestore = deferOnRestore,
+                    expectedClearEpoch = expectedClearEpoch
                 )
+                when (subAck) {
+                    IngestAck.STALE_EPOCH -> anyStale = true
+                    IngestAck.DEFERRED -> anyDeferred = true
+                    IngestAck.FAILED -> anyFailed = true
+                    IngestAck.DURABLE -> anyDurable = true
+                    IngestAck.FILTERED -> Unit
+                }
             }
-            return
+            return when {
+                anyStale -> IngestAck.STALE_EPOCH
+                anyDeferred -> IngestAck.DEFERRED
+                anyFailed -> IngestAck.FAILED
+                anyDurable -> IngestAck.DURABLE
+                else -> IngestAck.FILTERED
+            }
         }
-        ingestSingle(notif)
+        return ingestSingle(notif, deferOnRestore = deferOnRestore, expectedClearEpoch = expectedClearEpoch)
     }
 
     /**
@@ -400,6 +564,18 @@ class LedgerEngine(
         val event = raw.timestampMs to (raw.title to raw.content)
         if (delivered[key] == event) return ScreenIngestOutcome.ALREADY_EXISTS
 
+        // Ambiguous screen amounts (hasAmbiguousAmounts): NEVER silently merge into an existing buffer
+        // or pollute candidate uniqueness; preserve as an independent NEEDS_REVIEW observation for live
+        // PAY_SUCCESS / RECEIVE_SUCCESS, and skip without creating for BILL_DETAIL.
+        if (capture.hasAmbiguousAmounts || clue.ambiguityReason != null) {
+            return if (capture.pageKind == ScreenPageKind.BILL_DETAIL) {
+                store.addLog("SCREEN_SKIP", "账单详情页金额存在歧义，跳过缓冲合并且不新建账单")
+                ScreenIngestOutcome.SKIPPED_AMBIGUOUS
+            } else {
+                null
+            }
+        }
+
         val amountMinor = clue.amountMinor ?: return null
         val refTime = if (capture.pageKind == ScreenPageKind.BILL_DETAIL) {
             capture.eventTimeMs ?: return ScreenIngestOutcome.SKIPPED_NO_MATCH
@@ -463,31 +639,38 @@ class LedgerEngine(
         }
 
         if (candidates.isEmpty()) return null
-        if (capture.pageKind == ScreenPageKind.BILL_DETAIL && candidates.size > 1) {
+        if (candidates.size > 1) {
             store.addLog(
                 "SCREEN_SKIP",
-                "缓冲窗内存在 ${candidates.size} 笔同额候选，详情页为防错配跳过合并"
+                "缓冲窗内存在 ${candidates.size} 笔同额候选，为防错配跳过自动合并"
             )
-            return ScreenIngestOutcome.SKIPPED_AMBIGUOUS
+            return if (capture.pageKind == ScreenPageKind.BILL_DETAIL) {
+                ScreenIngestOutcome.SKIPPED_AMBIGUOUS
+            } else {
+                // Live PAY_SUCCESS / RECEIVE_SUCCESS with multiple buffer candidates MUST NOT pick closest
+                // and swallow an independent payment; let it proceed as an independent observation.
+                null
+            }
         }
 
-        val matched = if (candidates.size == 1) {
-            candidates.single()
-        } else {
-            candidates.minBy { abs(refTime - it.createdAtMs) }
+        val matched = candidates.single()
+        if (!mergeClueIntoBufferLocked(matched, raw, clue, key, event)) {
+            return null
         }
-        mergeClueIntoBufferLocked(matched, raw, clue, key, event)
         return ScreenIngestOutcome.MERGED_INTO_BUFFER
     }
 
-    private fun tryMergeIntoExistingBufferLocked(raw: RawNotification, clue: ParsedClue): Boolean {
+    private fun tryMergeIntoExistingBufferLocked(raw: RawNotification, clue: ParsedClue, nowMs: Long): BufferEnqueueOutcome? {
         val key = raw.appPackage to raw.notificationId
         val event = raw.timestampMs to (raw.title to raw.content)
-        if (delivered[key] == event) return false
+        if (delivered[key] == event) return BufferEnqueueOutcome.FILTERED
 
-        val matched = findMatchingBuffer(clue, raw.timestampMs) ?: return false
-        mergeClueIntoBufferLocked(matched, raw, clue, key, event)
-        return true
+        val matched = findMatchingBuffer(clue, raw.timestampMs) ?: return null
+        return if (mergeClueIntoBufferLocked(matched, raw, clue, key, event, nowMs)) {
+            BufferEnqueueOutcome.DURABLE
+        } else {
+            BufferEnqueueOutcome.FAILED
+        }
     }
 
     private fun mergeClueIntoBufferLocked(
@@ -495,21 +678,53 @@ class LedgerEngine(
         raw: RawNotification,
         clue: ParsedClue,
         key: Pair<String, String>,
-        event: Pair<Long, Pair<String, String>>
-    ) {
-        matched.clues.add(clue)
-        if (clue.roughDirection == "REFUND") {
-            matched.roughDirection = "REFUND"
-        } else if (matched.roughDirection == "UNKNOWN" && clue.roughDirection != "UNKNOWN") {
-            matched.roughDirection = clue.roughDirection
+        event: Pair<Long, Pair<String, String>>,
+        nowMs: Long = nowProvider()
+    ): Boolean {
+        // Build an isolated candidate copy BEFORE touching store so a failed commit NEVER mutates live buffer state.
+        val candidateClues = ArrayList<ParsedClue>(matched.clues.size + 1).apply {
+            addAll(matched.clues)
+            add(clue)
         }
-        store.addLog(
-            "DEDUP_MERGE",
-            "防重合并命中！将【${raw.appName}/${raw.sourceType}】合入已有同笔缓冲（共 ${matched.clues.size} 条，${MoneyMath.formatUnsignedMinor(matched.amountMinor ?: 0L, matched.currency, matched.scale)}）"
+        val candidateRoughDir = when {
+            clue.roughDirection == "REFUND" -> "REFUND"
+            matched.roughDirection == "UNKNOWN" && clue.roughDirection != "UNKNOWN" -> clue.roughDirection
+            else -> matched.roughDirection
+        }
+        val candidateGroup = matched.copy(
+            roughDirection = candidateRoughDir,
+            clues = candidateClues
         )
-        store.enqueueOffline(OfflineQueueItem(matched.groupId, nowProvider(), buildMergedPayload(matched)))
+        val payload = buildMergedPayload(candidateGroup)
+        val receiptId = raw.observationReceiptId?.takeIf { it.isNotBlank() }
+        val persisted = runCatching {
+            store.runInTransaction {
+                val ok = store.enqueueOffline(OfflineQueueItem(candidateGroup.groupId, nowMs, payload))
+                if (!ok) return@runInTransaction false
+                if (receiptId != null) {
+                    store.recordIngestReceipt(receiptId, nowMs)
+                } else {
+                    true
+                }
+            }
+        }.getOrDefault(false)
+        if (!persisted) return false
+
+        // Publish into RAM state ONLY after outermost persistence commit succeeded.
+        matched.clues.clear()
+        matched.clues.addAll(candidateClues)
+        matched.roughDirection = candidateRoughDir
         delivered[key] = event
         if (delivered.size > 256) delivered.remove(delivered.keys.first())
+        registerSmsExactDedupLocked(raw, nowMs)
+        recordRecentSmsShapeLocked(raw, clue.amountMinor, clue.currency, nowMs)
+        runCatching {
+            store.addLog(
+                "DEDUP_MERGE",
+                "防重合并命中！将【${raw.appName}/${raw.sourceType}】合入已有同笔缓冲（共 ${matched.clues.size} 条，${MoneyMath.formatUnsignedMinor(matched.amountMinor ?: 0L, matched.currency, matched.scale)}）"
+            )
+        }
+        return true
     }
 
     private fun matchesPlatformAcquirer(appPackage: String, text: String): Boolean {
@@ -532,13 +747,10 @@ class LedgerEngine(
     }
 
     /**
-     * Fixed-window (60s from first acceptance, non-renewing, bounded <= 256) exact SMS repost guard.
-     * - Executes atomically under [bufferLock].
-     * - Strictly limited to same package + same system notificationId + exact normalized title/content
-     *   (never swallows a different notificationId or modified content/balance/time).
-     * - Never logs raw SMS text or fingerprints.
+     * Pure read-only query for exact same-key SMS reposts within the fixed 60s window.
+     * Separated from [registerSmsExactDedupLocked] so a failed DB commit NEVER poisons the dedup cache.
      */
-    private fun isDuplicateSmsRepostLocked(raw: RawNotification, nowMs: Long): Boolean {
+    private fun isDuplicateSmsRepostQueryLocked(raw: RawNotification, nowMs: Long): Boolean {
         if (raw.sourceType != "sms" || raw.isGroupSummary || raw.notificationId.isBlank()) return false
         val dedupKey = SmsExactDedupKey(
             appPackage = raw.appPackage,
@@ -546,15 +758,26 @@ class LedgerEngine(
             normTitle = normalizeSmsRepushText(raw.title),
             normContent = normalizeSmsRepushText(raw.content)
         )
-        val firstAcceptedMs = smsExactDedupCache[dedupKey]
-        if (firstAcceptedMs != null) {
-            val elapsed = nowMs - firstAcceptedMs
-            if (elapsed in 0L..SMS_EXACT_DEDUP_WINDOW_MS) {
-                return true
-            }
-            smsExactDedupCache.remove(dedupKey)
+        val firstAcceptedMs = smsExactDedupCache[dedupKey] ?: return false
+        val elapsed = nowMs - firstAcceptedMs
+        if (elapsed in 0L..SMS_EXACT_DEDUP_WINDOW_MS) {
+            return true
         }
-        smsExactDedupCache[dedupKey] = nowMs
+        smsExactDedupCache.remove(dedupKey)
+        return false
+    }
+
+    private fun registerSmsExactDedupLocked(raw: RawNotification, nowMs: Long) {
+        if (raw.sourceType != "sms" || raw.isGroupSummary || raw.notificationId.isBlank()) return
+        val dedupKey = SmsExactDedupKey(
+            appPackage = raw.appPackage,
+            notificationId = raw.notificationId,
+            normTitle = normalizeSmsRepushText(raw.title),
+            normContent = normalizeSmsRepushText(raw.content)
+        )
+        if (dedupKey !in smsExactDedupCache) {
+            smsExactDedupCache[dedupKey] = nowMs
+        }
         if (smsExactDedupCache.size > MAX_SMS_EXACT_DEDUP_ENTRIES) {
             val expiredIt = smsExactDedupCache.entries.iterator()
             while (expiredIt.hasNext() && smsExactDedupCache.size > MAX_SMS_EXACT_DEDUP_ENTRIES) {
@@ -569,16 +792,112 @@ class LedgerEngine(
                 smsExactDedupCache.remove(oldest)
             }
         }
-        return false
     }
 
-    private fun enqueueIntoBufferLocked(raw: RawNotification, clue: ParsedClue) {
+    private fun recordRecentSmsShapeLocked(
+        raw: RawNotification,
+        amountMinor: Long?,
+        currency: String,
+        nowMs: Long
+    ) {
+        if (raw.sourceType != "sms") return
+        recentSmsShapeCache.addLast(
+            RecentSmsShapeMeta(
+                appPackage = raw.appPackage,
+                notificationId = raw.notificationId,
+                fromSummary = raw.fromSummary,
+                notifWhenMs = raw.notifWhenMs,
+                notifGroupKeyHash = raw.notifGroupKeyHash,
+                amountMinor = amountMinor,
+                currency = currency,
+                observedAtMs = nowMs
+            )
+        )
+        while (recentSmsShapeCache.size > MAX_RECENT_SMS_SHAPE_META) {
+            recentSmsShapeCache.removeFirst()
+        }
+    }
+
+    private fun findRecentSmsShapeMatchLocked(
+        appPackage: String,
+        amountMinor: Long?,
+        currency: String,
+        nowMs: Long
+    ): RecentSmsShapeMeta? {
+        if (amountMinor == null) return null
+        return recentSmsShapeCache.lastOrNull {
+            it.appPackage == appPackage &&
+                it.amountMinor == amountMinor &&
+                it.currency == currency &&
+                abs(nowMs - it.observedAtMs) <= SMS_EXACT_DEDUP_WINDOW_MS
+        }
+    }
+
+    private fun emitSmsRepostShapeDiagIfAllowed(
+        keyShape: String,
+        whenShape: String,
+        groupShape: String,
+        nowMs: Long
+    ) {
+        val diag = diagnosticLogs ?: return
+        val allowed = synchronized(bufferLock) {
+            if (smsShapeDiagCount >= MAX_SMS_SHAPE_DIAG_PER_PROCESS) {
+                false
+            } else if (nowMs - lastSmsShapeDiagAtMs < SMS_SHAPE_DIAG_RATE_LIMIT_MS) {
+                false
+            } else {
+                lastSmsShapeDiagAtMs = nowMs
+                smsShapeDiagCount++
+                true
+            }
+        }
+        if (allowed) {
+            runCatching {
+                diag.record(
+                    category = "NOTIFY",
+                    action = "SMS_REPOST_SHAPE",
+                    fields = mapOf(
+                        "keyShape" to keyShape,
+                        "whenShape" to whenShape,
+                        "groupShape" to groupShape
+                    )
+                )
+            }
+        }
+    }
+
+    private fun computeWhenShape(prevWhenMs: Long, currWhenMs: Long): String = when {
+        prevWhenMs <= 0L || currWhenMs <= 0L -> "WHEN_MISSING"
+        prevWhenMs == currWhenMs -> "WHEN_EQ"
+        else -> "WHEN_DIFF"
+    }
+
+    private fun computeGroupShape(prevGroupHash: String, currGroupHash: String): String = when {
+        prevGroupHash.isBlank() || currGroupHash.isBlank() -> "GROUP_NONE"
+        prevGroupHash == currGroupHash -> "GROUP_EQ"
+        else -> "GROUP_DIFF"
+    }
+
+    private fun enqueueIntoBufferLocked(raw: RawNotification, clue: ParsedClue): BufferEnqueueOutcome {
+        val nowMs = nowProvider()
+        val receiptId = raw.observationReceiptId?.takeIf { it.isNotBlank() }
+        if (receiptId != null && runCatching { store.hasIngestReceipt(receiptId) }.getOrDefault(false)) {
+            return BufferEnqueueOutcome.DURABLE
+        }
         val key = raw.appPackage to raw.notificationId
         val event = raw.timestampMs to (raw.title to raw.content)
-        if (delivered[key] == event) return
-        val nowMs = nowProvider()
-        if (isDuplicateSmsRepostLocked(raw, nowMs)) return
-        if (tryMergeIntoExistingBufferLocked(raw, clue)) return
+        if (delivered[key] == event) return BufferEnqueueOutcome.FILTERED
+        if (isDuplicateSmsRepostQueryLocked(raw, nowMs)) {
+            val prevShape = findRecentSmsShapeMatchLocked(raw.appPackage, clue.amountMinor, clue.currency, nowMs)
+            val whenShape = computeWhenShape(prevShape?.notifWhenMs ?: 0L, raw.notifWhenMs)
+            val groupShape = computeGroupShape(prevShape?.notifGroupKeyHash.orEmpty(), raw.notifGroupKeyHash)
+            // Rate-limited closed-set telemetry emitted lock-free via post-check helper is safe because
+            // diagnosticLogs uses its own leaf lock and never calls back into engine.
+            emitSmsRepostShapeDiagLocked("SAME_KEY", whenShape, groupShape, nowMs)
+            return BufferEnqueueOutcome.FILTERED
+        }
+        val mergeOutcome = tryMergeIntoExistingBufferLocked(raw, clue, nowMs)
+        if (mergeOutcome != null) return mergeOutcome
 
         val gid = UUID.randomUUID().toString()
         val baseExpiry = max(raw.timestampMs, nowMs)
@@ -592,10 +911,50 @@ class LedgerEngine(
             roughDirection = clue.roughDirection,
             clues = mutableListOf(clue)
         )
+        val payload = buildMergedPayload(group)
+        val persisted = runCatching {
+            store.runInTransaction {
+                val ok = store.enqueueOffline(OfflineQueueItem(group.groupId, nowMs, payload))
+                if (!ok) return@runInTransaction false
+                if (receiptId != null) {
+                    store.recordIngestReceipt(receiptId, nowMs)
+                } else {
+                    true
+                }
+            }
+        }.getOrDefault(false)
+        if (!persisted) return BufferEnqueueOutcome.FAILED
+
         buffers[gid] = group
-        store.enqueueOffline(OfflineQueueItem(group.groupId, nowMs, buildMergedPayload(group)))
         delivered[key] = event
         if (delivered.size > 256) delivered.remove(delivered.keys.first())
+        registerSmsExactDedupLocked(raw, nowMs)
+        recordRecentSmsShapeLocked(raw, clue.amountMinor, clue.currency, nowMs)
+        return BufferEnqueueOutcome.DURABLE
+    }
+
+    private fun emitSmsRepostShapeDiagLocked(
+        keyShape: String,
+        whenShape: String,
+        groupShape: String,
+        nowMs: Long
+    ) {
+        val diag = diagnosticLogs ?: return
+        if (smsShapeDiagCount >= MAX_SMS_SHAPE_DIAG_PER_PROCESS) return
+        if (nowMs - lastSmsShapeDiagAtMs < SMS_SHAPE_DIAG_RATE_LIMIT_MS) return
+        lastSmsShapeDiagAtMs = nowMs
+        smsShapeDiagCount++
+        runCatching {
+            diag.record(
+                category = "NOTIFY",
+                action = "SMS_REPOST_SHAPE",
+                fields = mapOf(
+                    "keyShape" to keyShape,
+                    "whenShape" to whenShape,
+                    "groupShape" to groupShape
+                )
+            )
+        }
     }
 
     private fun tryBackfillCommittedLocked(
@@ -603,6 +962,17 @@ class LedgerEngine(
         raw: RawNotification,
         clue: ParsedClue
     ): BackfillResult {
+        // Ambiguous screen amounts MUST NEVER mutate an existing committed transaction, attach links,
+        // bump revisions, or clear existing review reasons.
+        if (capture.hasAmbiguousAmounts || clue.ambiguityReason != null) {
+            store.addLog("SCREEN_SKIP", "屏幕抓屏存在多金额歧义，跳过对既有账单的自动回填")
+            return if (capture.pageKind == ScreenPageKind.BILL_DETAIL) {
+                BackfillResult.AMBIGUOUS
+            } else {
+                BackfillResult.NO_MATCH
+            }
+        }
+
         val extId = capture.externalId
         if (!extId.isNullOrBlank() && store.hasActiveSourceExternalId(extId)) {
             return BackfillResult.ALREADY_EXISTS
@@ -806,23 +1176,28 @@ class LedgerEngine(
         }
     }
 
-    private fun ingestSingle(notif: RawNotification) {
+    private fun ingestSingle(
+        notif: RawNotification,
+        deferOnRestore: Boolean = true,
+        expectedClearEpoch: Long? = null
+    ): IngestAck {
         val combined = "${notif.title} ${notif.content}".trim()
-        if (!isFinanceRelated(combined, notif.appPackage)) {
-            return
+        val extraction = AmountCandidateExtractor.extract(combined)
+        if (!isFinanceRelated(combined, notif.appPackage, extraction)) {
+            return IngestAck.FILTERED
         }
 
-        val clue = extractClue(notif)
+        val clue = extractClue(notif, extraction)
         if (clue.amountMinor == null && !clue.isZeroAuth) {
-            return
+            return IngestAck.FILTERED
         }
         // Consumer e-commerce / food-delivery / ride-hailing apps are NOT cash income accounts:
         // never let promo red packets or vague "到账" notices from these apps book as INCOME.
         if (notif.sourceType != ScreenBillParser.SOURCE_TYPE_ACCESSIBILITY &&
             clue.roughDirection == "IN" &&
-            (notif.appPackage in NON_FINANCIAL_CONSUMER_PACKAGES || isConsumerPlatformPromoRedPacketSms(notif, combined))
+            (notif.appPackage in NON_FINANCIAL_CONSUMER_PACKAGES || isConsumerPlatformPromoRedPacketSms(notif, clue.decisionText))
         ) {
-            return
+            return IngestAck.FILTERED
         }
         // Fail-closed guard for non-accessibility notifications:
         // if neither transaction direction nor primary amount role can be identified (and not zero-auth/internal),
@@ -836,26 +1211,32 @@ class LedgerEngine(
                 clue.candidates.firstOrNull { it.candidateId == cid }?.role
             }
             if (primaryRole == null || primaryRole == AmountRole.UNKNOWN) {
-                return
+                return IngestAck.FILTERED
             }
         }
         val (previewSanitized, _) = PrivacySanitizer.sanitize(
             "[${notif.appName}] ${notif.title}: ${notif.content}",
             profile
         )
-        store.addLog(
-            "CAPTURE",
-            "捕获动账通知：${notif.appName} | 预提金额=${clue.amountMinor?.let { MoneyMath.formatUnsignedMinor(it, clue.currency, clue.scale) } ?: "未知"} | 粗判=${clue.roughDirection}",
-            previewSanitized
-        )
 
         if (clue.isZeroAuth) {
-            synchronized(finalizeLock) {
-                synchronized(bufferLock) {
-                    if (restoring) {
-                        deferredDuringRestore.add(DeferredEvent.Notif(notif))
-                        return
+            val receiptId = notif.observationReceiptId?.takeIf { it.isNotBlank() }
+            val zeroOutcome: IngestAck = synchronized(finalizeLock) {
+                val gateOutcome: IngestAck? = synchronized(bufferLock) {
+                    if (expectedClearEpoch != null && restoreGateState.clearEpoch != expectedClearEpoch) {
+                        IngestAck.STALE_EPOCH
+                    } else if (restoring) {
+                        if (deferOnRestore) {
+                            deferredDuringRestore.add(DeferredEvent.Notif(notif))
+                        }
+                        IngestAck.DEFERRED
+                    } else {
+                        null
                     }
+                }
+                if (gateOutcome != null) return@synchronized gateOutcome
+                if (receiptId != null && runCatching { store.hasIngestReceipt(receiptId) }.getOrDefault(false)) {
+                    return@synchronized IngestAck.DURABLE
                 }
                 val group = BufferedGroup(
                     groupId = UUID.randomUUID().toString(),
@@ -867,20 +1248,61 @@ class LedgerEngine(
                     roughDirection = "ZERO_AUTH",
                     clues = mutableListOf(clue)
                 )
-                processGroup(group)
+                val persisted = runCatching {
+                    store.runInTransaction {
+                        val processed = processGroup(group)
+                        val durable = processed != null || store.listOfflineQueue().any { it.queueId == group.groupId }
+                        if (!durable) return@runInTransaction false
+                        if (receiptId != null) {
+                            store.recordIngestReceipt(receiptId, nowProvider())
+                        } else {
+                            true
+                        }
+                    }
+                }.getOrDefault(false)
+                if (persisted) IngestAck.DURABLE else IngestAck.FAILED
             }
-            notifyChanged()
-            return
+            if (zeroOutcome == IngestAck.DURABLE) {
+                runCatching {
+                    store.addLog(
+                        "CAPTURE",
+                        "捕获动账通知：${notif.appName} | 预提金额=${clue.amountMinor?.let { MoneyMath.formatUnsignedMinor(it, clue.currency, clue.scale) } ?: "未知"} | 粗判=${clue.roughDirection}",
+                        previewSanitized
+                    )
+                }
+                notifyChanged()
+            }
+            return zeroOutcome
         }
 
-        synchronized(bufferLock) {
-            if (restoring) {
-                deferredDuringRestore.add(DeferredEvent.Notif(notif))
-                return
+        val ack: IngestAck = synchronized(bufferLock) {
+            if (expectedClearEpoch != null && restoreGateState.clearEpoch != expectedClearEpoch) {
+                IngestAck.STALE_EPOCH
+            } else if (restoring) {
+                if (deferOnRestore) {
+                    deferredDuringRestore.add(DeferredEvent.Notif(notif))
+                }
+                IngestAck.DEFERRED
+            } else {
+                when (enqueueIntoBufferLocked(notif, clue)) {
+                    BufferEnqueueOutcome.DURABLE -> IngestAck.DURABLE
+                    BufferEnqueueOutcome.FILTERED -> IngestAck.FILTERED
+                    BufferEnqueueOutcome.FAILED -> IngestAck.FAILED
+                }
             }
-            enqueueIntoBufferLocked(notif, clue)
         }
-        notifyChanged()
+        // Post-commit audit logging and UI notifications run OUTSIDE engine locks and MUST NEVER downgrade DURABLE -> FAILED.
+        if (ack == IngestAck.DURABLE) {
+            runCatching {
+                store.addLog(
+                    "CAPTURE",
+                    "捕获动账通知：${notif.appName} | 预提金额=${clue.amountMinor?.let { MoneyMath.formatUnsignedMinor(it, clue.currency, clue.scale) } ?: "未知"} | 粗判=${clue.roughDirection}",
+                    previewSanitized
+                )
+            }
+            notifyChanged()
+        }
+        return ack
     }
 
     fun activeBufferCount(): Int = synchronized(bufferLock) { buffers.size }
@@ -924,15 +1346,27 @@ class LedgerEngine(
     fun clearAllData() {
         ledgerEpoch.incrementAndGet()
         abortAllQueueGatekeeperCalls()
+        val updatedGateState: RestoreGateState
         synchronized(replayLock) {
-            synchronized(bufferLock) {
-                buffers.clear()
-                delivered.clear()
-                smsExactDedupCache.clear()
-                store.clearLedgerAndLogs()
+            synchronized(finalizeLock) {
+                updatedGateState = synchronized(bufferLock) {
+                    buffers.clear()
+                    delivered.clear()
+                    smsExactDedupCache.clear()
+                    recentSmsShapeCache.clear()
+                    deferredDuringRestore.clear()
+                    store.clearLedgerAndLogs()
+                    val next = restoreGateState.copy(
+                        gateSeq = restoreGateState.gateSeq + 1L,
+                        clearEpoch = restoreGateState.clearEpoch + 1L
+                    )
+                    restoreGateState = next
+                    next
+                }
             }
             notifyChanged()
         }
+        publishRestoreGateState(updatedGateState)
     }
 
     /**
@@ -1131,7 +1565,7 @@ class LedgerEngine(
         val projResult = DeepSeekGatekeeperClient.buildOutboundProjection(
             channelRole = primaryRole,
             localMerchant = localParse.merchant,
-            sanitizedTextForHints = item.payload.sanitizedText,
+            sanitizedTextForHints = item.payload.decisionTextForHints.ifBlank { item.payload.sanitizedText },
             direction = localParse.direction,
             profile = profile,
             candidateInputs = candidates
@@ -1207,11 +1641,17 @@ class LedgerEngine(
                     ?: return@runInTransaction false
                 if (!queueItemMatchesSnapshot(current, item)) return@runInTransaction false
                 if (!isGroupAlreadyCommitted(item.queueId, item.payload)) {
-                    val enriched = applyGatekeeperDecisionSafely(localParse, decision)
+                    val effectiveDecision = sanitizeGatekeeperDecisionForLocalVoucher(
+                        local = localParse,
+                        payload = item.payload,
+                        decision = decision,
+                        candidateInputs = candidates
+                    )
+                    val enriched = applyGatekeeperDecisionSafely(localParse, effectiveDecision)
                     commitParsedTransactions(
                         payload = item.payload,
                         ai = enriched,
-                        aiGateDecision = decision,
+                        aiGateDecision = effectiveDecision,
                         localNeedsReviewBeforeGate = localParse.needsReview
                     )
                 }
@@ -1289,9 +1729,48 @@ class LedgerEngine(
     }
 
     /**
+     * Hard local guardrail before applying any cloud gatekeeper result:
+     * - Cloud SUGGEST_NOISE is ignored entirely (along with contradictory reason/merchant/category)
+     *   when local parsing has no local noise/ambiguity basis.
+     * - Cloud SUGGEST_MERGE must reference an actual valid same-amount/currency/direction candidate.
+     */
+    private fun sanitizeGatekeeperDecisionForLocalVoucher(
+        local: AiParseResult,
+        payload: MergedPayload,
+        decision: GatekeeperDecision?,
+        candidateInputs: List<Pair<Transaction, Long>>
+    ): GatekeeperDecision? {
+        if (decision == null) return null
+        val hasLocalNoiseBasis = local.needsReview ||
+            payload.ambiguityReason != null ||
+            local.reasoning.contains("模糊")
+        if (decision.action == GatekeeperAction.SUGGEST_NOISE && !hasLocalNoiseBasis) {
+            return null
+        }
+        if (decision.action == GatekeeperAction.SUGGEST_MERGE) {
+            val targetId = decision.suggestedTargetTxId
+            val validTarget = !targetId.isNullOrBlank() && candidateInputs.any { it.first.id == targetId }
+            if (!validTarget) {
+                return decision.copy(
+                    action = GatekeeperAction.KEEP_NEW,
+                    suggestedTargetTxId = null,
+                    reasonCode = if (decision.reasonCode == GatekeeperReasonCode.NOISE_CANDIDATE) {
+                        GatekeeperReasonCode.UNCERTAIN_KEEP_REVIEW
+                    } else {
+                        decision.reasonCode
+                    }
+                )
+            }
+        }
+        return decision
+    }
+
+    /**
      * Enforces strict Code > LLM boundaries:
      * - Model NEVER alters amount, currency, direction, refund, or internal status.
      * - Model NEVER silently swallows/merges or ignores an active financial notification.
+     * - Without a local noise basis, SUGGEST_NOISE is completely ignored and KEEP_NEW with low
+     *   confidence (< 0.70) NEVER promotes a reliable local voucher to NEEDS_REVIEW.
      * - Displayed reason comes strictly from local closed-set [GatekeeperReasonCode.localSummary].
      */
     private fun applyGatekeeperDecisionSafely(
@@ -1299,26 +1778,39 @@ class LedgerEngine(
         decision: GatekeeperDecision?
     ): AiParseResult {
         if (decision == null) return local
+        val hasLocalNoiseBasis = local.needsReview || local.reasoning.contains("模糊")
+        if (decision.action == GatekeeperAction.SUGGEST_NOISE && !hasLocalNoiseBasis) {
+            return local
+        }
         val genericCategories = setOf("日用", "副业/其他收入", "人情转账")
         val finalCategory = if (decision.suggestedCategory != null &&
             decision.confidence >= 0.75 &&
-            local.category in genericCategories
+            local.category in genericCategories &&
+            decision.reasonCode != GatekeeperReasonCode.NOISE_CANDIDATE
         ) {
             decision.suggestedCategory
         } else {
             local.category
         }
-        val extraNeedsReview = decision.action == GatekeeperAction.SUGGEST_MERGE ||
-            decision.action == GatekeeperAction.SUGGEST_NOISE ||
-            decision.confidence < 0.70
+        val extraNeedsReview = when (decision.action) {
+            GatekeeperAction.SUGGEST_MERGE -> !decision.suggestedTargetTxId.isNullOrBlank()
+            GatekeeperAction.SUGGEST_NOISE -> hasLocalNoiseBasis
+            GatekeeperAction.KEEP_NEW -> false
+        }
         val merchantSuggestionSuffix = if (decision.suggestedMerchant != null &&
-            isGenericMerchantName(local.merchant)
+            isGenericMerchantName(local.merchant) &&
+            decision.reasonCode != GatekeeperReasonCode.NOISE_CANDIDATE
         ) {
             "（参考商户:${decision.suggestedMerchant}）"
         } else {
             ""
         }
-        val closedReason = "${local.reasoning} [${decision.reasonCode.localSummary}$merchantSuggestionSuffix]"
+        val effectiveReasonCode = if (!hasLocalNoiseBasis && decision.reasonCode == GatekeeperReasonCode.NOISE_CANDIDATE) {
+            GatekeeperReasonCode.MERCHANT_CATEGORY_CONFIDENT
+        } else {
+            decision.reasonCode
+        }
+        val closedReason = "${local.reasoning} [${effectiveReasonCode.localSummary}$merchantSuggestionSuffix]"
         return local.copy(
             category = finalCategory,
             needsReview = local.needsReview || extraNeedsReview,
@@ -2398,9 +2890,8 @@ class LedgerEngine(
                 // Strictly verifies MERGE.afterRevisions == old.revision so post-merge edits/status changes are
                 // NEVER silently overwritten, and NEVER falls back to legacy per-source split on revision conflict!
                 when (val boundaryLookup = findMatchingMergeBoundaryRestore(
-                    txId = old.id,
-                    currentRevision = old.revision,
-                    currentSourceIds = currentSourceIds
+                    tx = old,
+                    currentLinks = oldLinks
                 )) {
                     is MergeBoundaryLookup.PostMergeModified -> {
                         store.addLog(
@@ -2410,15 +2901,30 @@ class LedgerEngine(
                         return@runInTransaction null
                     }
                     is MergeBoundaryLookup.ExactMatch -> {
-                        val (prevPrimary, prevIncoming, restoredLinks) = boundaryLookup
-                        val restoredPrimary = prevPrimary.copy(
-                            sanitizedText = prevPrimary.sanitizedText.ifBlank { old.sanitizedText },
+                        val existingIncoming = store.getTransaction(boundaryLookup.prevIncoming.id)
+                        val incomingLinksNow = store.listSourcesForTransaction(boundaryLookup.prevIncoming.id)
+                        val incomingValid = when (boundaryLookup.expectedIncomingStatus) {
+                            "ABSENT" -> existingIncoming == null && incomingLinksNow.isEmpty()
+                            "REVERTED" -> existingIncoming != null &&
+                                existingIncoming.status == TxStatus.REVERTED &&
+                                (boundaryLookup.expectedIncomingRev == null || existingIncoming.revision == boundaryLookup.expectedIncomingRev) &&
+                                incomingLinksNow.isEmpty()
+                            else -> false
+                        }
+                        if (!incomingValid) {
+                            store.addLog(
+                                "SPLIT_BLOCKED",
+                                "合并账单(${old.id.take(8)})拆出目标状态或链接已被修改，已阻止直接拆分"
+                            )
+                            return@runInTransaction null
+                        }
+                        val restoredPrimary = boundaryLookup.prevPrimary.copy(
+                            sanitizedText = boundaryLookup.prevPrimary.sanitizedText.ifBlank { old.sanitizedText },
                             updatedAtMs = now,
                             revision = old.revision + 1
                         )
-                        val existingIncoming = store.getTransaction(prevIncoming.id)
-                        val restoredIncoming = prevIncoming.copy(
-                            sanitizedText = prevIncoming.sanitizedText.ifBlank { existingIncoming?.sanitizedText.orEmpty() },
+                        val restoredIncoming = boundaryLookup.prevIncoming.copy(
+                            sanitizedText = boundaryLookup.prevIncoming.sanitizedText.ifBlank { existingIncoming?.sanitizedText.orEmpty() },
                             updatedAtMs = now,
                             revision = (existingIncoming?.revision ?: 0) + 1
                         )
@@ -2432,6 +2938,16 @@ class LedgerEngine(
                             restoredIncoming.id to restoredIncoming.revision
                         )
                         val inverse = JSONObject().apply {
+                            put("causalOp", "SPLIT_BOUNDARY")
+                            put("splitFromMergeOpId", boundaryLookup.boundaryOpId)
+                            put("primaryTxId", old.id)
+                            put("incomingTxId", restoredIncoming.id)
+                            if (!boundaryLookup.parentBoundaryOpId.isNullOrBlank()) {
+                                // Parent boundary authorizes ONLY primaryTxId at restoredPrimary.revision
+                                // (NEVER inherited by the split-out child restoredIncoming.id).
+                                put("authorizedParentBoundaryOpId", boundaryLookup.parentBoundaryOpId)
+                                put("authorizedPrimaryRev", restoredPrimary.revision)
+                            }
                             put("transactions", JSONArray().apply {
                                 put(BackupCodec.txToJson(old))
                                 if (existingIncoming != null) put(BackupCodec.txToJson(existingIncoming))
@@ -2466,7 +2982,7 @@ class LedgerEngine(
                         store.deleteLinksForTransaction(restoredIncoming.id)
                         store.saveTransaction(restoredPrimary)
                         store.saveTransaction(restoredIncoming)
-                        store.saveLinks(restoredLinks)
+                        store.saveLinks(boundaryLookup.restoredLinks)
                         store.saveChange(ch)
                         return@runInTransaction listOf(restoredPrimary, restoredIncoming) to ch
                     }
@@ -2576,95 +3092,375 @@ class LedgerEngine(
             out
         }
 
-    private fun findMatchingMergeBoundaryRestore(
-        txId: String,
+    private fun parseLinksArray(arr: JSONArray?): List<TransactionSourceLink>? {
+        if (arr == null) return null
+        val out = ArrayList<TransactionSourceLink>(arr.length())
+        for (i in 0 until arr.length()) {
+            val lo = arr.optJSONObject(i) ?: return null
+            val role = runCatching { SourceLinkRole.valueOf(lo.getString("linkRole")) }.getOrNull() ?: return null
+            out.add(
+                TransactionSourceLink(
+                    transactionId = lo.getString("transactionId"),
+                    sourceId = lo.getString("sourceId"),
+                    linkRole = role,
+                    candidateId = if (lo.isNull("candidateId")) null else lo.optString("candidateId").ifBlank { null }
+                )
+            )
+        }
+        return out
+    }
+
+    private fun linkMultiset(links: List<TransactionSourceLink>): Map<TransactionSourceLink, Int> {
+        val m = HashMap<TransactionSourceLink, Int>()
+        for (l in links) {
+            m[l] = (m[l] ?: 0) + 1
+        }
+        return m
+    }
+
+    /**
+     * Verifies business projection equality ignoring revision / updatedAtMs / sanitizedText
+     * (matching BackupCodec.txToJson projection semantics).
+     */
+    private fun matchesBusinessProjection(actual: Transaction, expected: Transaction): Boolean {
+        return actual.id == expected.id &&
+            actual.direction == expected.direction &&
+            actual.amountMinor == expected.amountMinor &&
+            actual.currency == expected.currency &&
+            actual.scale == expected.scale &&
+            actual.settlementAmountMinor == expected.settlementAmountMinor &&
+            actual.settlementCurrency == expected.settlementCurrency &&
+            actual.settlementScale == expected.settlementScale &&
+            actual.settlementIsEstimated == expected.settlementIsEstimated &&
+            actual.merchant == expected.merchant &&
+            actual.itemSummary == expected.itemSummary &&
+            actual.category == expected.category &&
+            actual.paymentMethod == expected.paymentMethod &&
+            actual.sourceChannels == expected.sourceChannels &&
+            actual.mergedNotifications == expected.mergedNotifications &&
+            actual.status == expected.status &&
+            actual.ignoreReason == expected.ignoreReason &&
+            actual.relatedTxId == expected.relatedTxId &&
+            actual.rescuedByUser == expected.rescuedByUser
+    }
+
+    /**
+     * Resolves the UNIQUE active causal merge-boundary authorization for (primaryTxId, currentRevision)
+     * strictly from causal pointers (independent of physical change-list ordering!).
+     * Detects missing/multi-head/cycle/dangling pointers and distinguishes "never had a protected boundary"
+     * from "had a protected boundary but currently non-reversible" (blocking legacy per-source fallback).
+     */
+    private fun resolveCausalBoundaryForPrimary(
+        primaryTxId: String,
         currentRevision: Int,
-        currentSourceIds: Set<String>
-    ): MergeBoundaryLookup {
-        val changes = store.listChanges(Int.MAX_VALUE)
-        for (ch in changes) {
+        allChanges: List<TransactionChange>
+    ): Pair<Boolean, List<CausalBoundaryAuth>> {
+        val byOpId = allChanges.associateBy { it.opId }
+        val mergeByOpId = HashMap<String, Pair<TransactionChange, JSONObject>>()
+        var hasAnyProtectedBoundary = false
+
+        for (ch in allChanges) {
             if (ch.opType != ChangeOpType.MERGE) continue
-            if (txId !in ch.affectedTxIds) continue
             val inv = runCatching { JSONObject(ch.inversePayloadJson) }.getOrNull() ?: continue
             if (!inv.optBoolean("mergeBoundary", false)) continue
-            val txArr = inv.optJSONArray("transactions") ?: continue
-            val linkArr = inv.optJSONArray("restoreLinks") ?: continue
-            if (txArr.length() != 2 || linkArr.length() < 2) continue
+            val pId = inv.optString("primaryTxId", "").ifBlank {
+                ch.afterRevisions.keys.singleOrNull() ?: ch.affectedTxIds.firstOrNull().orEmpty()
+            }
+            if (pId == primaryTxId) {
+                hasAnyProtectedBoundary = true
+                mergeByOpId[ch.opId] = ch to inv
+            }
+        }
+        if (!hasAnyProtectedBoundary) {
+            return false to emptyList()
+        }
 
-            val txs = listOf(
+        // Cycle check on parentBoundaryOpId pointers
+        for ((opId, pair) in mergeByOpId) {
+            val visited = HashSet<String>()
+            var curId: String? = opId
+            while (curId != null) {
+                if (!visited.add(curId)) {
+                    // Cycle detected -> fail closed as modified
+                    return true to emptyList()
+                }
+                val curInv = mergeByOpId[curId]?.second ?: break
+                val parentId = curInv.optString("parentBoundaryOpId", "").ifBlank { null }
+                if (parentId != null && parentId !in mergeByOpId) {
+                    // Dangling parent pointer on this chain
+                    if (curId == opId) return true to emptyList()
+                    break
+                }
+                curId = parentId
+            }
+        }
+
+        val activeAuths = mutableListOf<CausalBoundaryAuth>()
+
+        // 1. Direct MERGE authorization: MERGE itself produced (primaryTxId, currentRevision)
+        for ((opId, pair) in mergeByOpId) {
+            val (ch, inv) = pair
+            if (ch.afterRevisions[primaryTxId] != currentRevision) continue
+            val incomingId = inv.optString("incomingTxId", "").ifBlank {
+                ch.affectedTxIds.firstOrNull { it != primaryTxId }.orEmpty()
+            }
+            if (incomingId.isBlank()) continue
+            val parentId = inv.optString("parentBoundaryOpId", "").ifBlank { null }
+            val expStatus = inv.optString("expectedIncomingStatus", "ABSENT").ifBlank { "ABSENT" }
+            val expRev = if (inv.has("expectedIncomingRev") && !inv.isNull("expectedIncomingRev")) inv.optInt("expectedIncomingRev") else null
+            activeAuths.add(
+                CausalBoundaryAuth(
+                    boundaryOpId = opId,
+                    parentBoundaryOpId = parentId,
+                    primaryTxId = primaryTxId,
+                    incomingTxId = incomingId,
+                    authorizedPrimaryRev = currentRevision,
+                    expectedIncomingStatus = expStatus,
+                    expectedIncomingRev = expRev,
+                    mergeChange = ch,
+                    mergeInverse = inv
+                )
+            )
+        }
+
+        // 2. SPLIT_BOUNDARY authorization: a SPLIT restored primaryTxId to currentRevision and explicitly
+        //    authorized parentBoundaryOpId ONLY for primaryTxId (never for split-out child).
+        for (ch in allChanges) {
+            if (ch.opType != ChangeOpType.SPLIT) continue
+            if (ch.afterRevisions[primaryTxId] != currentRevision) continue
+            val inv = runCatching { JSONObject(ch.inversePayloadJson) }.getOrNull() ?: continue
+            if (inv.optString("causalOp", "") != "SPLIT_BOUNDARY") continue
+            if (inv.optString("primaryTxId", "") != primaryTxId) continue
+            if (inv.optInt("authorizedPrimaryRev", -1) != currentRevision) continue
+            val parentOpId = inv.optString("authorizedParentBoundaryOpId", "").ifBlank { null } ?: continue
+            val (parentMerge, parentInv) = mergeByOpId[parentOpId] ?: return true to emptyList()
+            val incomingId = parentInv.optString("incomingTxId", "").ifBlank {
+                parentMerge.affectedTxIds.firstOrNull { it != primaryTxId }.orEmpty()
+            }
+            if (incomingId.isBlank()) continue
+            val grandParentId = parentInv.optString("parentBoundaryOpId", "").ifBlank { null }
+            val expStatus = parentInv.optString("expectedIncomingStatus", "ABSENT").ifBlank { "ABSENT" }
+            val expRev = if (parentInv.has("expectedIncomingRev") && !parentInv.isNull("expectedIncomingRev")) parentInv.optInt("expectedIncomingRev") else null
+            activeAuths.add(
+                CausalBoundaryAuth(
+                    boundaryOpId = parentOpId,
+                    parentBoundaryOpId = grandParentId,
+                    primaryTxId = primaryTxId,
+                    incomingTxId = incomingId,
+                    authorizedPrimaryRev = currentRevision,
+                    expectedIncomingStatus = expStatus,
+                    expectedIncomingRev = expRev,
+                    mergeChange = parentMerge,
+                    mergeInverse = parentInv
+                )
+            )
+        }
+
+        // 3. UNDO_SPLIT_REAUTH authorization: undoing a SPLIT transitioned primaryTxId to currentRevision
+        //    and child to REVERTED@expectedIncomingRev, re-authorizing the original MERGE opId.
+        for (ch in allChanges) {
+            if (ch.opType != ChangeOpType.UNDO) continue
+            if (ch.afterRevisions[primaryTxId] != currentRevision) continue
+            val inv = runCatching { JSONObject(ch.inversePayloadJson) }.getOrNull() ?: continue
+            if (inv.optString("causalOp", "") != "UNDO_SPLIT_REAUTH") continue
+            if (inv.optString("primaryTxId", "") != primaryTxId) continue
+            if (inv.optInt("authorizedPrimaryRev", -1) != currentRevision) continue
+            val reauthMergeOpId = inv.optString("reauthorizedMergeOpId", "").ifBlank { null } ?: continue
+            val (targetMerge, targetInv) = mergeByOpId[reauthMergeOpId] ?: return true to emptyList()
+            val incomingId = inv.optString("incomingTxId", "").ifBlank {
+                targetInv.optString("incomingTxId", "")
+            }
+            if (incomingId.isBlank()) continue
+            val parentId = targetInv.optString("parentBoundaryOpId", "").ifBlank { null }
+            val expStatus = inv.optString("expectedIncomingStatus", "REVERTED")
+            val expRev = if (inv.has("expectedIncomingRev") && !inv.isNull("expectedIncomingRev")) inv.optInt("expectedIncomingRev") else null
+            activeAuths.add(
+                CausalBoundaryAuth(
+                    boundaryOpId = reauthMergeOpId,
+                    parentBoundaryOpId = parentId,
+                    primaryTxId = primaryTxId,
+                    incomingTxId = incomingId,
+                    authorizedPrimaryRev = currentRevision,
+                    expectedIncomingStatus = expStatus,
+                    expectedIncomingRev = expRev,
+                    mergeChange = targetMerge,
+                    mergeInverse = targetInv
+                )
+            )
+        }
+
+        // Ensure referenced parent opId (if any) exists in byOpId
+        val validAuths = activeAuths.filter { auth ->
+            auth.parentBoundaryOpId == null || auth.parentBoundaryOpId in mergeByOpId && auth.parentBoundaryOpId in byOpId
+        }
+        return true to validAuths
+    }
+
+    private fun findMatchingMergeBoundaryRestore(
+        tx: Transaction,
+        currentLinks: List<TransactionSourceLink>
+    ): MergeBoundaryLookup {
+        val allChanges = store.listChanges(Int.MAX_VALUE)
+        val (hasProtectedBoundary, activeAuths) = resolveCausalBoundaryForPrimary(tx.id, tx.revision, allChanges)
+        if (!hasProtectedBoundary) {
+            return MergeBoundaryLookup.NoBoundaryMerge
+        }
+        // Must have a UNIQUE unambiguous authorization for (tx.id, tx.revision)
+        if (activeAuths.size != 1) {
+            return MergeBoundaryLookup.PostMergeModified
+        }
+        val auth = activeAuths.single()
+        val inv = auth.mergeInverse
+        val txArr = inv.optJSONArray("transactions") ?: return MergeBoundaryLookup.PostMergeModified
+        val restoreLinks = parseLinksArray(inv.optJSONArray("restoreLinks")) ?: return MergeBoundaryLookup.PostMergeModified
+        if (txArr.length() != 2 || restoreLinks.size < 2) return MergeBoundaryLookup.PostMergeModified
+
+        val txs = runCatching {
+            listOf(
                 BackupCodec.txFromJson(txArr.getJSONObject(0)),
                 BackupCodec.txFromJson(txArr.getJSONObject(1))
             )
-            val prevPrimary = txs.firstOrNull { it.id == txId } ?: continue
-            val prevIncoming = txs.firstOrNull { it.id != txId } ?: continue
+        }.getOrNull() ?: return MergeBoundaryLookup.PostMergeModified
+        val prevPrimary = txs.firstOrNull { it.id == tx.id } ?: return MergeBoundaryLookup.PostMergeModified
+        val prevIncoming = txs.firstOrNull { it.id != tx.id } ?: return MergeBoundaryLookup.PostMergeModified
 
-            val existingIncoming = store.getTransaction(prevIncoming.id)
-            if (existingIncoming != null && existingIncoming.status != TxStatus.REVERTED) continue
+        val primaryLinksCount = restoreLinks.count { it.transactionId == prevPrimary.id }
+        val incomingLinksCount = restoreLinks.count { it.transactionId == prevIncoming.id }
+        if (primaryLinksCount < 1 || incomingLinksCount < 1) return MergeBoundaryLookup.PostMergeModified
 
-            val links = ArrayList<TransactionSourceLink>(linkArr.length())
-            for (i in 0 until linkArr.length()) {
-                val lo = linkArr.getJSONObject(i)
-                links.add(
-                    TransactionSourceLink(
-                        transactionId = lo.getString("transactionId"),
-                        sourceId = lo.getString("sourceId"),
-                        linkRole = SourceLinkRole.valueOf(lo.getString("linkRole")),
-                        candidateId = if (lo.isNull("candidateId")) null else lo.optString("candidateId").ifBlank { null }
-                    )
-                )
+        // Verify ALL sources referenced by restoreLinks still exist in the store
+        val allExistingSourceIds = store.listAllSources().map { it.id }.toSet()
+        val boundarySourceIds = restoreLinks.map { it.sourceId }.toSet()
+        if (!allExistingSourceIds.containsAll(boundarySourceIds)) {
+            return MergeBoundaryLookup.PostMergeModified
+        }
+
+        // Dispatch strictly by boundarySchema:
+        // - schema=2 (or any record carrying boundarySchema): MUST contain valid postMergeTx + non-empty postMergeLinks;
+        //   missing or corrupted fields IMMEDIATELY fail closed with PostMergeModified (never fall back to beta.15!).
+        // - genuine legacy beta.15 (no boundarySchema/postMergeTx/postMergeLinks): require exact single-layer source set match.
+        if (inv.has("boundarySchema")) {
+            val schema = inv.optInt("boundarySchema", -1)
+            if (schema != 2) return MergeBoundaryLookup.PostMergeModified
+            val postMergeTxObj = inv.optJSONObject("postMergeTx") ?: return MergeBoundaryLookup.PostMergeModified
+            val postMergeLinks = parseLinksArray(inv.optJSONArray("postMergeLinks"))
+                ?.takeIf { it.isNotEmpty() }
+                ?: return MergeBoundaryLookup.PostMergeModified
+            val expectedPostTx = runCatching { BackupCodec.txFromJson(postMergeTxObj) }.getOrNull()
+                ?: return MergeBoundaryLookup.PostMergeModified
+            if (!matchesBusinessProjection(tx, expectedPostTx)) {
+                return MergeBoundaryLookup.PostMergeModified
             }
-            val boundarySourceIds = links.map { it.sourceId }.toSet()
-            val primaryLinksCount = links.count { it.transactionId == prevPrimary.id }
-            val incomingLinksCount = links.count { it.transactionId == prevIncoming.id }
-            if (primaryLinksCount >= 1 && incomingLinksCount >= 1 &&
-                currentSourceIds.containsAll(boundarySourceIds)
-            ) {
-                val expectedAfterRev = ch.afterRevisions[txId]
-                return if (boundarySourceIds == currentSourceIds &&
-                    expectedAfterRev != null &&
-                    expectedAfterRev == currentRevision
-                ) {
-                    MergeBoundaryLookup.ExactMatch(prevPrimary, prevIncoming, links)
-                } else {
-                    MergeBoundaryLookup.PostMergeModified
+            if (linkMultiset(currentLinks) != linkMultiset(postMergeLinks)) {
+                return MergeBoundaryLookup.PostMergeModified
+            }
+        } else {
+            if (inv.has("postMergeTx") || inv.has("postMergeLinks")) {
+                return MergeBoundaryLookup.PostMergeModified
+            }
+            val currentSourceIds = currentLinks.map { it.sourceId }.toSet()
+            if (currentSourceIds != boundarySourceIds) {
+                return MergeBoundaryLookup.PostMergeModified
+            }
+        }
+
+        return MergeBoundaryLookup.ExactMatch(
+            boundaryOpId = auth.boundaryOpId,
+            parentBoundaryOpId = auth.parentBoundaryOpId,
+            prevPrimary = prevPrimary,
+            prevIncoming = prevIncoming,
+            restoredLinks = restoreLinks,
+            expectedIncomingStatus = auth.expectedIncomingStatus,
+            expectedIncomingRev = auth.expectedIncomingRev
+        )
+    }
+
+    /**
+     * Validates ALL write targets for undoing [change] inside the active transaction BEFORE any mutation:
+     * - Every entry in afterRevisions exists at exact expectedRev.
+     * - Every implicit restore target in inversePayloadJson.transactions (e.g. auto-MERGE's incomingTxId
+     *   omitted from afterRevisions) satisfies its expected ABSENT/REVERTED state and zero-links check.
+     * - Every sourceId referenced in restoreLinks still exists.
+     */
+    private fun canUndoChangeLocked(change: TransactionChange): Boolean {
+        if (change.opType == ChangeOpType.UNDO) return false
+        if (change.afterRevisions.isEmpty()) return false
+        for ((txId, expectedRev) in change.afterRevisions) {
+            val cur = store.getTransaction(txId) ?: return false
+            if (cur.revision != expectedRev) return false
+        }
+        val inv = runCatching { JSONObject(change.inversePayloadJson) }.getOrNull() ?: return false
+        val removeArr = inv.optJSONArray("removeTxIds")
+        if (removeArr != null) {
+            for (i in 0 until removeArr.length()) {
+                val rid = removeArr.getString(i)
+                val spawned = store.getTransaction(rid) ?: return false
+                val expRev = change.afterRevisions[rid] ?: return false
+                if (spawned.revision != expRev) return false
+            }
+        }
+        val txArr = inv.optJSONArray("transactions")
+        if (txArr != null) {
+            val expIncomingStatus = inv.optString("expectedIncomingStatus", "ABSENT").ifBlank { "ABSENT" }
+            val expIncomingRev = if (inv.has("expectedIncomingRev") && !inv.isNull("expectedIncomingRev")) inv.optInt("expectedIncomingRev") else null
+            for (i in 0 until txArr.length()) {
+                val prev = runCatching { BackupCodec.txFromJson(txArr.getJSONObject(i)) }.getOrNull() ?: return false
+                if (prev.id !in change.afterRevisions) {
+                    // Target row is NOT covered by afterRevisions (e.g. auto-MERGE incoming standalone row):
+                    // verify it has NOT been occupied, advanced, or linked by another transaction!
+                    val existing = store.getTransaction(prev.id)
+                    val existingLinks = store.listSourcesForTransaction(prev.id)
+                    val okTarget = when (expIncomingStatus) {
+                        "ABSENT" -> existing == null && existingLinks.isEmpty()
+                        "REVERTED" -> existing != null &&
+                            existing.status == TxStatus.REVERTED &&
+                            (expIncomingRev == null || existing.revision == expIncomingRev) &&
+                            existingLinks.isEmpty()
+                        else -> false
+                    }
+                    if (!okTarget) return false
                 }
             }
         }
-        return MergeBoundaryLookup.NoBoundaryMerge
+        val linkArr = inv.optJSONArray("restoreLinks")
+        if (linkArr != null) {
+            val links = parseLinksArray(linkArr) ?: return false
+            if (links.isNotEmpty()) {
+                val allSourceIds = store.listAllSources().map { it.id }.toSet()
+                if (links.any { it.sourceId !in allSourceIds }) return false
+            }
+        }
+        return true
     }
 
     /**
-     * Finds the latest undoable (non-UNDO) TransactionChange affecting [txId] where EVERY affected
-     * transaction is still at the exact post-operation revision (matching undoChange's atomic precondition).
-     * Scans full change history so unrelated changes on other transactions never hide a valid undo action.
+     * Finds the UNIQUE causal non-UNDO TransactionChange that produced [txId]'s exact current revision
+     * and passes full precondition validation (completely independent of physical change-list ordering,
+     * so shuffled backup arrays yield identical results).
      */
     fun findLatestUndoableChangeForTransaction(txId: String): TransactionChange? {
+        val currentTx = store.getTransaction(txId) ?: return null
+        val currentRev = currentTx.revision
         val changes = store.listChanges(Int.MAX_VALUE)
-        for (ch in changes) {
-            if (txId !in ch.affectedTxIds) continue
-            if (ch.opType == ChangeOpType.UNDO) return null
-            val allMatch = ch.afterRevisions.isNotEmpty() && ch.afterRevisions.all { (affectedId, expectedRev) ->
-                store.getTransaction(affectedId)?.revision == expectedRev
-            }
-            return if (allMatch) ch else null
+        val writers = changes.filter { ch ->
+            ch.afterRevisions[txId] == currentRev
         }
-        return null
+        if (writers.size != 1) return null
+        val latestWriter = writers.single()
+        if (latestWriter.opType == ChangeOpType.UNDO) return null
+        return if (canUndoChangeLocked(latestWriter)) latestWriter else null
     }
 
     /**
-     * Transactionally undoes a prior operation ONLY if every affected transaction is still at the exact
-     * post-operation revision (prevents stale undo buttons from clobbering newer user edits).
+     * Transactionally undoes a prior operation ONLY if every affected & implicit target satisfies
+     * exact revision, absence/tombstone, zero-link, and source-existence preconditions.
+     * When undoing a causal SPLIT_BOUNDARY, issues an UNDO_SPLIT_REAUTH record carrying the child's
+     * newly incremented REVERTED tombstone revision so the original MERGE can be split again cleanly.
      */
     fun undoChange(opId: String): Boolean = synchronized(finalizeLock) {
         val ok = store.runInTransaction {
             val change = store.getChange(opId) ?: return@runInTransaction false
-            if (change.opType == ChangeOpType.UNDO) return@runInTransaction false
-
-            // Revision check across all affected transactions
-            for ((txId, expectedRev) in change.afterRevisions) {
-                val cur = store.getTransaction(txId) ?: return@runInTransaction false
-                if (cur.revision != expectedRev) return@runInTransaction false
-            }
+            if (!canUndoChangeLocked(change)) return@runInTransaction false
 
             val inv = JSONObject(change.inversePayloadJson)
             val now = nowProvider()
@@ -2780,13 +3576,31 @@ class LedgerEngine(
                 }
             }
 
+            val undoInverseObj = JSONObject().put("undoneOpId", opId)
+            if (change.opType == ChangeOpType.SPLIT && inv.optString("causalOp", "") == "SPLIT_BOUNDARY") {
+                val mergeOpId = inv.optString("splitFromMergeOpId", "").ifBlank { null }
+                val pId = inv.optString("primaryTxId", "").ifBlank { null }
+                val incId = inv.optString("incomingTxId", "").ifBlank { null }
+                val restoredPrimaryRev = pId?.let { afterUndoRevs[it] }
+                val revertedChildRev = incId?.let { afterUndoRevs[it] }
+                if (mergeOpId != null && pId != null && incId != null && restoredPrimaryRev != null && revertedChildRev != null) {
+                    undoInverseObj.put("causalOp", "UNDO_SPLIT_REAUTH")
+                    undoInverseObj.put("reauthorizedMergeOpId", mergeOpId)
+                    undoInverseObj.put("primaryTxId", pId)
+                    undoInverseObj.put("authorizedPrimaryRev", restoredPrimaryRev)
+                    undoInverseObj.put("incomingTxId", incId)
+                    undoInverseObj.put("expectedIncomingStatus", "REVERTED")
+                    undoInverseObj.put("expectedIncomingRev", revertedChildRev)
+                }
+            }
+
             store.saveChange(
                 TransactionChange(
                     opType = ChangeOpType.UNDO,
                     affectedTxIds = change.affectedTxIds,
                     beforeRevisions = change.afterRevisions,
                     afterRevisions = afterUndoRevs,
-                    inversePayloadJson = JSONObject().put("undoneOpId", opId).toString(),
+                    inversePayloadJson = undoInverseObj.toString(),
                     createdAtMs = now
                 )
             )
@@ -2814,11 +3628,7 @@ class LedgerEngine(
             val mCurr = monthlyAll.filter { it.currency == curr }
             val mActive = mCurr.filter { it.status == TxStatus.RECORDED || it.status == TxStatus.NEEDS_REVIEW }
             val grossMinor = mActive.filter { it.direction == TxDirection.EXPENSE }.sumOf { it.amountMinor }
-            val suspectDupMinor = mActive.filter {
-                it.status == TxStatus.NEEDS_REVIEW &&
-                    it.direction == TxDirection.EXPENSE &&
-                    !it.relatedTxId.isNullOrBlank()
-            }.sumOf { it.amountMinor }
+            val suspectDupMinor = computeVerifiedSuspectDuplicateExpenseMinor(mActive, scale)
             val refundMinor = mActive.filter { it.direction == TxDirection.REFUND }.sumOf { it.amountMinor }
             val offsetMinor = mActive.filter { it.direction == TxDirection.REIMBURSEMENT_OFFSET }.sumOf { it.amountMinor }
             val netPersonalMinor = grossMinor - refundMinor - offsetMinor
@@ -3099,7 +3909,9 @@ class LedgerEngine(
         // Cross-channel 5-minute review hint (NEVER silently swallows an independent transaction):
         // Keeps the new transaction as an independent ledger row and flags NEEDS_REVIEW + relatedTxId
         // so the user can explicitly confirm merge or keep both independent.
-        if (status == TxStatus.RECORDED &&
+        // Also covers ambiguous screen captures (NEEDS_REVIEW + ambiguityReason) so they can link to a
+        // candidate for review WITHOUT silently mutating the target transaction or clearing review reasons.
+        if ((status == TxStatus.RECORDED || (status == TxStatus.NEEDS_REVIEW && payload.ambiguityReason != null && relatedTxId == null)) &&
             (direction == TxDirection.EXPENSE || direction == TxDirection.INCOME || direction == TxDirection.REFUND) &&
             ai.amountMinor > 0L &&
             payload.splitParts.isEmpty()
@@ -3114,6 +3926,44 @@ class LedgerEngine(
                 relatedTxId = reviewCand.id
                 reasoning = "$reasoning [5分钟内存在同额跨渠道记录，已保留独立账单并标记待核对，可在详情页一键合并或保留为独立记录]"
                 store.addLog("CROSS_CHANNEL_REVIEW", "5分钟内存在同额跨渠道候选，已保留独立账单待核对")
+            } else {
+                val repostCand = findSameChannelShortWindowRepostCandidate(
+                    payload = payload,
+                    ai = ai,
+                    sources = sources
+                )
+                if (repostCand != null) {
+                    status = TxStatus.NEEDS_REVIEW
+                    relatedTxId = repostCand.id
+                    reasoning = "$reasoning [短窗内存在同渠道同额疑似重推，已保留独立账单供核对]"
+                    store.addLog("SAME_CHANNEL_REPOST_REVIEW", "短窗内存在同渠道同额疑似重推，已保留独立账单待核对")
+                    if (sources.any { it.sourceType == "sms" }) {
+                        val shapeMeta = synchronized(bufferLock) {
+                            val matching = recentSmsShapeCache.filter {
+                                it.amountMinor == ai.amountMinor &&
+                                    it.currency == ai.currency &&
+                                    abs(now - it.observedAtMs) <= SAME_CHANNEL_REPOST_WINDOW_MS
+                            }
+                            if (matching.size >= 2) {
+                                val prev = matching[matching.size - 2]
+                                val curr = matching.last()
+                                val keyShape = when {
+                                    prev.notificationId == curr.notificationId -> "SAME_KEY"
+                                    prev.fromSummary != curr.fromSummary -> "SUMMARY_LEAF"
+                                    else -> "DISTINCT_KEY"
+                                }
+                                Triple(
+                                    keyShape,
+                                    computeWhenShape(prev.notifWhenMs, curr.notifWhenMs),
+                                    computeGroupShape(prev.notifGroupKeyHash, curr.notifGroupKeyHash)
+                                )
+                            } else {
+                                Triple("DISTINCT_KEY", "WHEN_MISSING", "GROUP_NONE")
+                            }
+                        }
+                        emitSmsRepostShapeDiagIfAllowed(shapeMeta.first, shapeMeta.second, shapeMeta.third, now)
+                    }
+                }
             }
         }
         val aiGateSuggestedTargetTxId = aiGateDecision?.takeIf {
@@ -3133,7 +3983,8 @@ class LedgerEngine(
             }
         }
 
-        // Strict mirror transfer netting: requires explicit transfer semantics, distinct own card tails, AND UNIQUE candidate!
+        // Strict mirror transfer netting: requires explicit transfer semantics, distinct own card tails,
+        // no counterparty tail/third-party payee conflict (A->other + other->B MUST NOT net), AND UNIQUE candidate!
         if (status == TxStatus.RECORDED &&
             (direction == TxDirection.EXPENSE || direction == TxDirection.INCOME) &&
             ai.amountMinor > 0L
@@ -3146,15 +3997,27 @@ class LedgerEngine(
                 sinceMs = payload.createdAtMs - mirrorWindowMs,
                 untilMs = payload.createdAtMs + mirrorWindowMs
             )
-            val currentTail = extractOwnCardTail(ai.paymentMethod, payload.sanitizedText)
-            val currentHasTransferWord = TRANSFER_SEMANTIC_WORDS.any { payload.sanitizedText.contains(it) }
-            val qualified = if (currentTail != null && currentHasTransferWord) {
+            val currentDecisionText = payload.decisionTextForHints.ifBlank { payload.sanitizedText }
+            val currentTails = extractSelfAndCounterpartyTails(ai.paymentMethod, currentDecisionText)
+            val currentTail = extractOwnCardTail(ai.paymentMethod, currentDecisionText)
+            val currentCounterpartyTail = currentTails.second
+            val currentHasTransferWord = TRANSFER_SEMANTIC_WORDS.any { currentDecisionText.contains(it) }
+            val currentHasThirdPartyCounterparty = hasNonSelfConcreteTransferCounterparty(ai.merchant, profile)
+            val qualified = if (currentTail != null && currentHasTransferWord && !currentHasThirdPartyCounterparty) {
                 rawCandidates.filter { cand ->
+                    val candTails = extractSelfAndCounterpartyTails(cand.paymentMethod, cand.sanitizedText)
                     val candTail = extractOwnCardTail(cand.paymentMethod, cand.sanitizedText)
+                    val candCounterpartyTail = candTails.second
+                    val counterpartyCompatible =
+                        (currentCounterpartyTail == null || currentCounterpartyTail == candTail) &&
+                            (candCounterpartyTail == null || candCounterpartyTail == currentTail)
+                    val candHasThirdParty = hasNonSelfConcreteTransferCounterparty(cand.merchant, profile)
                     !cand.rescuedByUser &&
                         abs(payload.createdAtMs - cand.occurredAtMs) <= mirrorWindowMs &&
                         TRANSFER_SEMANTIC_WORDS.any { cand.sanitizedText.contains(it) } &&
-                        candTail != null && candTail != currentTail
+                        candTail != null && candTail != currentTail &&
+                        counterpartyCompatible &&
+                        !candHasThirdParty
                 }
             } else {
                 emptyList()
@@ -3396,7 +4259,8 @@ class LedgerEngine(
 
         // Decouple funding account from payee/credit-institution names:
         // Bank cards (explicit cardTail or bank app/SMS) MUST NEVER be overwritten by payee terms like 抖音月付/花呗.
-        val bankClue = sorted.firstOrNull { (it.raw.appName.contains("银行") || extractBankNameFromText(it.raw.title, it.raw.content) != null) && it.cardTail != null }
+        // Only scan allowed decision clauses (never excluded promo/loan-quote clauses) when deriving payment method.
+        val bankClue = sorted.firstOrNull { (it.raw.appName.contains("银行") || extractBankNameFromText("", it.decisionText) != null) && it.cardTail != null }
             ?: sorted.firstOrNull { it.cardTail != null }
             ?: sorted.firstOrNull { it.raw.appName.contains("银行") }
 
@@ -3405,14 +4269,14 @@ class LedgerEngine(
             val bankName = if (bankClue.raw.appName.contains("银行")) {
                 bankClue.raw.appName
             } else {
-                extractBankNameFromText(bankClue.raw.title, bankClue.raw.content) ?: bankClue.raw.appName
+                extractBankNameFromText("", bankClue.decisionText) ?: bankClue.raw.appName
             }
-            val isCreditCard = "${bankClue.raw.title} ${bankClue.raw.content}".contains("信用卡")
+            val isCreditCard = bankClue.decisionText.contains("信用卡")
             paymentMethod = if (isCreditCard) "$bankName(尾号${bankClue.cardTail})" else "$bankName(${bankClue.cardTail})"
         }
         if (paymentMethod.isBlank()) {
             for (c in sorted) {
-                val t = "${c.raw.title} ${c.raw.content}"
+                val t = c.decisionText
                 when {
                     t.contains("花呗") -> { paymentMethod = "花呗"; break }
                     t.contains("美团月付") -> { paymentMethod = "美团月付"; break }
@@ -3427,18 +4291,24 @@ class LedgerEngine(
         if (paymentMethod.isBlank()) {
             paymentMethod = when {
                 bankClue != null -> if (bankClue.cardTail != null) "${bankClue.raw.appName}(${bankClue.cardTail})" else bankClue.raw.appName
-                primary.raw.content.contains("零钱") -> "微信零钱"
-                primary.raw.content.contains("余额") && !primary.raw.content.contains("可用余额") -> "支付宝余额"
+                primary.decisionText.contains("零钱") -> "微信零钱"
+                primary.decisionText.contains("余额") && !primary.decisionText.contains("可用余额") -> "支付宝余额"
                 else -> primary.raw.appName
             }
         }
 
         val mergedRaw = sorted.joinToString("\n") { c ->
-            val merchant = notificationMerchant(c.raw)
+            val merchant = notificationMerchant(c.raw, c.decisionText)
             val hint = if (merchant == "未知商户") "" else " 商户：$merchant，"
             "[${c.raw.appName}/${c.raw.sourceType}] ${c.raw.title}: ${c.raw.content}$hint"
         }
+        val mergedDecisionRaw = sorted.joinToString("\n") { c ->
+            val merchant = notificationMerchant(c.raw, c.decisionText)
+            val hint = if (merchant == "未知商户") "" else " 商户：$merchant，"
+            "[${c.raw.appName}/${c.raw.sourceType}] ${c.decisionText}$hint"
+        }
         val (sanitized, redactionNotes) = PrivacySanitizer.sanitize(mergedRaw, profile)
+        val (sanitizedDecision, _) = PrivacySanitizer.sanitize(mergedDecisionRaw, profile)
         val preReason = sorted.firstNotNullOfOrNull { it.preInternalReason }
         val (deepLink, deepLinkLabel) = DEEP_LINKS[primary.raw.appPackage]
             ?: ("walletwatcher://detail" to "查看${primary.raw.appName}原账单")
@@ -3491,7 +4361,8 @@ class LedgerEngine(
             deepLinkLabel = deepLinkLabel,
             sources = sorted.map { it.sourceRecord },
             merchantHintOverride = merchantOverride,
-            localItemHint = localItemHint
+            localItemHint = localItemHint,
+            decisionTextForHints = sanitizedDecision
         )
     }
 
@@ -3522,7 +4393,11 @@ class LedgerEngine(
             ACCOUNT_CREDIT_VOUCHER_REGEX.containsMatchIn(clauseActionText)
     }
 
-    private fun isFinanceRelated(text: String, appPackage: String = ""): Boolean {
+    private fun isFinanceRelated(
+        text: String,
+        appPackage: String = "",
+        preExtracted: CandidateExtractionResult? = null
+    ): Boolean {
         if (FAILED_TX_KEYWORDS.any { text.contains(it) }) {
             return false
         }
@@ -3535,75 +4410,83 @@ class LedgerEngine(
             return true
         }
 
-        val clauses = AmountCandidateExtractor.splitClauses(text)
-        val pendingClauses = clauses.filter { AmountCandidateExtractor.isPendingOrUpcomingClause(it) }
-        val nonPendingClauses = clauses.filterNot { AmountCandidateExtractor.isPendingOrUpcomingClause(it) }
-        if (pendingClauses.isNotEmpty()) {
-            val nonPendingActionClauses = nonPendingClauses.map { stripBrandNoise(it) }
-            val hasCompletedInNonPending = nonPendingActionClauses.any { clause ->
+        val extraction = preExtracted ?: AmountCandidateExtractor.extract(text)
+        val excludedClauses = extraction.excludedPromoOrPendingClauses
+        val allowedClauses = extraction.allowedDecisionClauses
+        if (excludedClauses.isNotEmpty()) {
+            // A title like "到账成功" MUST NEVER override an excluded loan-promo / approval-pending body
+            // when no bookable primary amount survives in the allowed clauses.
+            if (extraction.primaryCandidate == null) {
+                return false
+            }
+            val allowedActionClauses = allowedClauses.map { stripBrandNoise(it) }
+            val hasCompletedInAllowed = allowedActionClauses.any { clause ->
                 COMPLETED_CLAUSE_VOUCHER_KEYWORDS.any { clause.contains(it) } ||
                     PAID_AMOUNT_OVERRIDE_REGEX.containsMatchIn(clause) ||
                     ACCOUNT_CREDIT_VOUCHER_REGEX.containsMatchIn(clause)
             }
-            val hasDigitInNonPending = nonPendingClauses.any { DIGIT_REGEX.containsMatchIn(it) }
-            if (!hasCompletedInNonPending || !hasDigitInNonPending) {
+            val hasDigitInAllowed = allowedClauses.any { DIGIT_REGEX.containsMatchIn(it) }
+            if (!hasCompletedInAllowed || !hasDigitInAllowed) {
                 return false
             }
         }
 
-        val hasContextualNoise = CONTEXTUAL_NOISE_KEYWORDS.any { text.contains(it) } ||
-            RATE_QUOTE_SUFFIX_REGEX.containsMatchIn(text) ||
-            FULL_REDUCTION_PROMO_REGEX.containsMatchIn(text) ||
-            STACK_RED_PACKET_PROMO_REGEX.containsMatchIn(text) ||
-            CONSUMER_PROMO_THRESHOLD_REGEX.containsMatchIn(text)
+        val allowedText = allowedClauses.joinToString(" ")
+        val hasContextualNoise = CONTEXTUAL_NOISE_KEYWORDS.any { allowedText.contains(it) } ||
+            RATE_QUOTE_SUFFIX_REGEX.containsMatchIn(allowedText) ||
+            FULL_REDUCTION_PROMO_REGEX.containsMatchIn(allowedText) ||
+            STACK_RED_PACKET_PROMO_REGEX.containsMatchIn(allowedText) ||
+            CONSUMER_PROMO_THRESHOLD_REGEX.containsMatchIn(allowedText)
         if (hasContextualNoise) {
-            val isRealVoucher = nonPendingClauses
+            val isRealVoucher = allowedClauses
                 .map { stripBrandNoise(it) }
                 .any { hasRealCompletedVoucher(it) }
             if (!isRealVoucher) return false
         }
 
-        val nonPendingActionText = nonPendingClauses.joinToString(" ") { stripBrandNoise(it) }
+        val allowedActionText = allowedClauses.joinToString(" ") { stripBrandNoise(it) }
 
         // Non-financial consumer apps (Meituan, Taobao, PDD, JD, Douyin, Didi) are NOT bank/wallet income
         // accounts: strictly require completed-tense payment/debit/refund/repayment actions bound to amounts
         // so generic marketing verbs like "消费满100元享会员权益" or "支持7天无理由退款" never slip through.
         if (appPackage in NON_FINANCIAL_CONSUMER_PACKAGES) {
             val hasCompletedConsumerAction = CONSUMER_PLATFORM_COMPLETED_ACTIONS.any {
-                nonPendingActionText.contains(it, ignoreCase = true)
-            } || CONSUMER_PAID_AMOUNT_REGEX.containsMatchIn(nonPendingActionText)
-            return hasCompletedConsumerAction && nonPendingClauses.any { DIGIT_REGEX.containsMatchIn(it) }
+                allowedActionText.contains(it, ignoreCase = true)
+            } || CONSUMER_PAID_AMOUNT_REGEX.containsMatchIn(allowedActionText)
+            return hasCompletedConsumerAction && allowedClauses.any { DIGIT_REGEX.containsMatchIn(it) }
         }
 
-        val hasTransactionAction = TRANSACTION_ACTION_KEYWORDS.any { nonPendingActionText.contains(it, ignoreCase = true) } ||
-            PAID_AMOUNT_ACTION_REGEX.containsMatchIn(nonPendingActionText) ||
-            RECEIVED_AMOUNT_ACTION_REGEX.containsMatchIn(nonPendingActionText)
+        val hasTransactionAction = TRANSACTION_ACTION_KEYWORDS.any { allowedActionText.contains(it, ignoreCase = true) } ||
+            PAID_AMOUNT_ACTION_REGEX.containsMatchIn(allowedActionText) ||
+            RECEIVED_AMOUNT_ACTION_REGEX.containsMatchIn(allowedActionText)
         if (hasTransactionAction) {
-            return nonPendingClauses.any { DIGIT_REGEX.containsMatchIn(it) }
+            return allowedClauses.any { DIGIT_REGEX.containsMatchIn(it) }
         }
         return false
     }
 
-    private fun extractClue(notif: RawNotification): ParsedClue {
+    private fun extractClue(
+        notif: RawNotification,
+        preExtracted: CandidateExtractionResult? = null
+    ): ParsedClue {
         val text = "${notif.title} ${notif.content}"
-        val extraction = AmountCandidateExtractor.extract(text)
+        val extraction = preExtracted ?: AmountCandidateExtractor.extract(text)
         val primaryCand = extraction.primaryCandidate
-        val cardTail = extractCardTail(notif, text)
         val isZeroAuth = isZeroAuthText(text)
 
-        val nonPendingClauses = AmountCandidateExtractor.splitClauses(text)
-            .filterNot { AmountCandidateExtractor.isPendingOrUpcomingClause(it) }
-        val effectiveDirText = if (!isZeroAuth && nonPendingClauses.isNotEmpty()) {
-            nonPendingClauses.joinToString(" ")
+        val decisionText = if (!isZeroAuth && extraction.allowedDecisionClauses.isNotEmpty()) {
+            extraction.allowedDecisionClauses.joinToString("，")
         } else {
             text
         }
+        val cardTail = extractCardTail(notif, decisionText)
+
         val textNoPayer = stripBrandNoise(
-            effectiveDirText.replace("付款方", "").replace("付款人", "").replace("向你付款", "").replace("向您付款", "")
+            decisionText.replace("付款方", "").replace("付款人", "").replace("向你付款", "").replace("向您付款", "")
         )
-        val actionText = stripBrandNoise(effectiveDirText)
-        val explicitOffset = listOf("AA返还", "AA收款", "朋友返还", "分摊返还", "报销", "差旅报销", "垫付返还").any { text.contains(it, ignoreCase = true) }
-        val explicitIncome = listOf("向你付款", "向您付款", "收款到账", "收款成功", "已存入", "代发工资", "工资入账", "代发薪资", "薪资入账", "证券转银行").any { text.contains(it) }
+        val actionText = stripBrandNoise(decisionText)
+        val explicitOffset = listOf("AA返还", "AA收款", "朋友返还", "分摊返还", "报销", "差旅报销", "垫付返还").any { decisionText.contains(it, ignoreCase = true) }
+        val explicitIncome = listOf("向你付款", "向您付款", "收款到账", "收款成功", "已存入", "代发工资", "工资入账", "代发薪资", "薪资入账", "证券转银行").any { decisionText.contains(it) }
         val hasStrongOutVerb = listOf("付款", "支出", "消费", "扣款", "已扣", "已付", "支取", "划扣", "代扣", "实付", "支付成功", "已支付", "成功支付", "银行转证券", "提现", "分期购机", "垫付").any { textNoPayer.contains(it) } ||
             PAID_AMOUNT_ACTION_REGEX.containsMatchIn(textNoPayer)
         val hasIncomeVerb = listOf("收款", "收入", "入账", "到账", "工资", "代发", "转入", "分红", "股息").any { actionText.contains(it) } ||
@@ -3613,22 +4496,22 @@ class LedgerEngine(
         val roughDir = when {
             isZeroAuth -> "ZERO_AUTH"
             explicitOffset -> "OFFSET"
-            listOf("退款", "已退回", "原路退回", "退货").any { text.contains(it) } -> "REFUND"
+            listOf("退款", "已退回", "原路退回", "退货").any { decisionText.contains(it) } -> "REFUND"
             explicitIncome -> "IN"
             hasIncomeVerb -> if (hasStrongOutVerb) "OUT" else "IN"
             hasGeneralOutVerb -> "OUT"
-            Regex("""(?:[¥￥]|RMB|CNY|[：:\s])\s*-\s*\d""").containsMatchIn(text) -> "OUT"
-            Regex("""(?:[¥￥]|RMB|CNY|[：:\s])\s*\+\s*\d""").containsMatchIn(text) -> "IN"
+            Regex("""(?:[¥￥]|RMB|CNY|[：:\s])\s*-\s*\d""").containsMatchIn(decisionText) -> "OUT"
+            Regex("""(?:[¥￥]|RMB|CNY|[：:\s])\s*\+\s*\d""").containsMatchIn(decisionText) -> "IN"
             else -> "UNKNOWN"
         }
 
         var preInternal: String? = null
-        val isFeeOnlyOrDividend = listOf("分红", "股息").any { text.contains(it) }
+        val isFeeOnlyOrDividend = listOf("分红", "股息").any { decisionText.contains(it) }
         if (!isFeeOnlyOrDividend) {
             for ((label, kws) in INTERNAL_KEYWORDS) {
-                if (kws.any { text.contains(it) }) {
+                if (kws.any { decisionText.contains(it) }) {
                     // Do not treat utility/phone/membership recharge as wallet internal recharge
-                    if (label == "钱包充值/提现" && listOf("话费充值", "水费充值", "电费充值", "燃气充值", "油卡充值", "会员充值", "游戏充值").any { text.contains(it) }) {
+                    if (label == "钱包充值/提现" && listOf("话费充值", "水费充值", "电费充值", "燃气充值", "油卡充值", "会员充值", "游戏充值").any { decisionText.contains(it) }) {
                         continue
                     }
                     preInternal = "命中第一道过滤网【$label】，不计入日常收支。"
@@ -3636,16 +4519,16 @@ class LedgerEngine(
                 }
             }
         }
-        if (preInternal == null && !isFeeOnlyOrDividend && profile.brokers.any { text.contains(it) }) {
-            val isMembershipOrPurchase = listOf("会员", "续费", "课程", "套餐", "商城", "软件").any { text.contains(it) }
-            val hasTransferContext = listOf("转账", "存管", "转出", "转入", "划转", "证券", "保证金", "银证").any { text.contains(it) }
+        if (preInternal == null && !isFeeOnlyOrDividend && profile.brokers.any { decisionText.contains(it) }) {
+            val isMembershipOrPurchase = listOf("会员", "续费", "课程", "套餐", "商城", "软件").any { decisionText.contains(it) }
+            val hasTransferContext = listOf("转账", "存管", "转出", "转入", "划转", "证券", "保证金", "银证").any { decisionText.contains(it) }
             if (!isMembershipOrPurchase && hasTransferContext) {
                 preInternal = "交易对手匹配本地券商列表（银证资金划转），属于内部流转。"
             }
         }
         val names = listOf(profile.realName) + profile.aliases
         if (preInternal == null && names.filter { it.isNotBlank() }.any { name ->
-                listOf("向", "给", "收款方：", "收款人：").any { text.contains(it + name) }
+                listOf("向", "给", "收款方：", "收款人：").any { decisionText.contains(it + name) }
             }) {
             preInternal = "收款方匹配本人档案"
         }
@@ -3661,10 +4544,16 @@ class LedgerEngine(
             else -> 55
         }
 
-        val merchantHint = notificationMerchant(notif)
-        val parsedBodyMinuteMs = parseBankBodyEventMinuteMs("${notif.title} ${notif.content}", notif.timestampMs)
+        val merchantHint = notificationMerchant(notif, decisionText)
+        val parsedBodyMinuteMs = parseBankBodyEventMinuteMs(decisionText, notif.timestampMs)
         val fp = notif.dedupFingerprintOverride?.takeIf { it.isNotBlank() }
             ?: shortFingerprint(notif.appPackage, notif.sourceType, primaryCand?.amountMinor, primaryCand?.currency ?: "CNY", merchantHint, notif.timestampMs / 60_000L)
+        val singleSourceBank = if (notif.sourceType == "sms") {
+            extractCanonicalBankName("", decisionText, emptyList())
+        } else {
+            null
+        }
+        val effectiveChannelPrefix = singleSourceBank ?: notif.appName
         val sourceRecord = TransactionSource(
             id = UUID.randomUUID().toString(),
             sourceType = notif.sourceType,
@@ -3678,7 +4567,7 @@ class LedgerEngine(
             shortFingerprint = fp,
             cardTail = cardTail,
             merchantHint = if (merchantHint == "未知商户") "" else merchantHint,
-            channelLabel = if (cardTail != null) "${notif.appName}($cardTail)" else notif.appName
+            channelLabel = if (cardTail != null) "$effectiveChannelPrefix($cardTail)" else effectiveChannelPrefix
         )
 
         return ParsedClue(
@@ -3697,7 +4586,8 @@ class LedgerEngine(
             cardTail = cardTail,
             isZeroAuth = isZeroAuth,
             preInternalReason = preInternal,
-            sourceRecord = sourceRecord
+            sourceRecord = sourceRecord,
+            decisionText = decisionText
         )
     }
 
@@ -3714,17 +4604,20 @@ class LedgerEngine(
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
-    private fun notificationMerchant(raw: RawNotification): String {
+    private fun notificationMerchant(raw: RawNotification, decisionText: String? = null): String {
         val override = raw.merchantOverride?.trim()
         if (!override.isNullOrBlank() && override != "未知商户") return override
-        val merchant = AiClient.extractMerchant(raw.content)
+        val effectiveText = decisionText?.takeIf { it.isNotBlank() } ?: raw.content
+        val merchant = AiClient.extractMerchant(effectiveText)
         if (merchant != "未知商户") return merchant
+        if (decisionText != null) return "未知商户"
         val title = raw.title.trim()
         return if (title.endsWith("咖啡") || title.endsWith("便利店") || title.endsWith("超市")) title
         else AiClient.extractMerchant(title)
     }
 
     private fun findMatchingBuffer(clue: ParsedClue, nowMs: Long): BufferedGroup? {
+        if (clue.ambiguityReason != null) return null
         val amountMinor = clue.amountMinor ?: return null
         for (group in buffers.values) {
             if (abs(nowMs - group.createdAtMs) > dedupWindowMs) continue
@@ -3774,13 +4667,25 @@ class LedgerEngine(
                 }) continue
                 val existingApps = group.clues.map { it.raw.appPackage }.toSet()
                 val existingSources = group.clues.map { it.raw.appPackage to it.raw.sourceType }.toSet()
+                // Exact same notificationId slot update ALWAYS merges; for non-SMS app notifications ONLY
+                // (e.g. WeChat child + FLAG_GROUP_SUMMARY shell emitted ~80ms apart), allow a single
+                // 1-to-1 leaf<->summary pair within 3s matching exact content and non-conflicting groupKeyHash
+                // (strictly disabled for SMS so SMS never silently swallows genuine duplicate messages).
                 val isSameAppNearDuplicate = group.clues.any { prior ->
                     prior.raw.appPackage == clue.raw.appPackage &&
-                        (prior.raw.notificationId == clue.raw.notificationId ||
-                            (prior.raw.fromSummary != clue.raw.fromSummary &&
-                                abs(prior.raw.timestampMs - clue.raw.timestampMs) <= 3_000L &&
-                                prior.raw.content == clue.raw.content))
-                }
+                        prior.raw.notificationId == clue.raw.notificationId
+                } || (clue.raw.sourceType != "sms" &&
+                    group.clues.none { it.raw.appPackage == clue.raw.appPackage && it.raw.fromSummary == clue.raw.fromSummary && it.raw.content == clue.raw.content } &&
+                    group.clues.any { prior ->
+                        prior.raw.appPackage == clue.raw.appPackage &&
+                            prior.raw.sourceType == clue.raw.sourceType &&
+                            prior.raw.fromSummary != clue.raw.fromSummary &&
+                            abs(prior.raw.timestampMs - clue.raw.timestampMs) <= 3_000L &&
+                            prior.raw.content == clue.raw.content &&
+                            (prior.raw.notifGroupKeyHash.isBlank() ||
+                                clue.raw.notifGroupKeyHash.isBlank() ||
+                                prior.raw.notifGroupKeyHash == clue.raw.notifGroupKeyHash)
+                    })
                 val isSameAppDiffSource = clue.raw.appPackage in existingApps &&
                     (clue.raw.appPackage to clue.raw.sourceType) !in existingSources
                 val isCrossAppWithTrustedCorrelation = clue.raw.appPackage !in existingApps &&
@@ -3941,11 +4846,11 @@ class LedgerEngine(
                 return@filter false
             }
 
-            // Same-card balance conflict guard: two rapid identical-amount charges on the same card yield different balances
+            // Same-card balance conflict guard (strict != 0L): two rapid identical-amount charges yield different balances.
             if (incomingTail != null && candTail == incomingTail && incomingBalanceMinor != null) {
                 val candBalanceMinor = existingSources.flatMap { it.amountCandidates }
                     .firstOrNull { it.role == AmountRole.BALANCE }?.amountMinor
-                if (candBalanceMinor != null && abs(incomingBalanceMinor - candBalanceMinor) > 1L) {
+                if (candBalanceMinor != null && incomingBalanceMinor != candBalanceMinor) {
                     return@filter false
                 }
             }
@@ -3989,6 +4894,89 @@ class LedgerEngine(
         return qualified.minByOrNull { abs(it.occurredAtMs - payload.createdAtMs) }
     }
 
+    /**
+     * Dedicated same-channel short-window (60s) repost review candidate lookup, strictly separated from
+     * cross-channel matching. Never silently swallows: preserves the incoming transaction as an independent
+     * NEEDS_REVIEW row pointing to the closest matching same-channel transaction when there is no strong-ID
+     * or balance conflict (same card with changed balance means two distinct real transactions!).
+     */
+    private fun findSameChannelShortWindowRepostCandidate(
+        payload: MergedPayload,
+        ai: AiParseResult,
+        sources: List<TransactionSource>
+    ): Transaction? {
+        val primarySrc = sources.firstOrNull() ?: return null
+        if (primarySrc.sourceType != "sms" && primarySrc.sourceType != "notification") return null
+        val recent = store.findBackfillCandidates(
+            amountMinor = ai.amountMinor,
+            currency = ai.currency,
+            sinceMs = payload.createdAtMs - SAME_CHANNEL_REPOST_WINDOW_MS,
+            untilMs = payload.createdAtMs + SAME_CHANNEL_REPOST_WINDOW_MS
+        )
+        if (recent.isEmpty()) return null
+
+        val incomingExternalIds = sources.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }.toSet()
+        val incomingBalanceMinor = sources.flatMap { it.amountCandidates }
+            .firstOrNull { it.role == AmountRole.BALANCE }?.amountMinor
+        val incomingTail = extractAnyCardTail(ai.paymentMethod, payload.decisionTextForHints.ifBlank { payload.sanitizedText }, sources)
+        val incomingBank = extractCanonicalBankName(ai.paymentMethod, payload.decisionTextForHints.ifBlank { payload.sanitizedText }, sources)
+        val incomingNormText = normalizeSmsRepushText(payload.sanitizedText)
+        val incomingEventTimeMs = primarySrc.sourceEventTimeMs ?: payload.createdAtMs
+        val incomingMerchantConcrete = !isAcquirerOrBankGenericMerchant(ai.merchant)
+
+        val candidates = recent.filter { cand ->
+            if (cand.direction != ai.direction) return@filter false
+            if (cand.status != TxStatus.RECORDED && cand.status != TxStatus.NEEDS_REVIEW) return@filter false
+            if (abs(payload.createdAtMs - cand.occurredAtMs) > SAME_CHANNEL_REPOST_WINDOW_MS) return@filter false
+
+            val existingSources = store.listSourcesForTransaction(cand.id).map { it.first }
+            val matchingSrc = existingSources.firstOrNull {
+                it.appPackage == primarySrc.appPackage && it.sourceType == primarySrc.sourceType
+            } ?: return@filter false
+
+            val existingExternalIds = existingSources.mapNotNull { it.externalId?.takeIf(String::isNotBlank) }.toSet()
+            if (incomingExternalIds.isNotEmpty() && existingExternalIds.isNotEmpty() &&
+                incomingExternalIds.intersect(existingExternalIds).isEmpty()
+            ) {
+                return@filter false
+            }
+
+            val candTail = extractAnyCardTail(cand.paymentMethod, cand.sanitizedText, existingSources)
+            if (incomingTail != null && candTail != null && incomingTail != candTail) {
+                return@filter false
+            }
+
+            // Strict balance conflict check (!= 0L): two real consecutive same-amount SMS messages have different balances.
+            if (incomingBalanceMinor != null) {
+                val candBalanceMinor = existingSources.flatMap { it.amountCandidates }
+                    .firstOrNull { it.role == AmountRole.BALANCE }?.amountMinor
+                if (candBalanceMinor != null && candBalanceMinor != incomingBalanceMinor) {
+                    return@filter false
+                }
+            }
+
+            val candMerchantConcrete = !isAcquirerOrBankGenericMerchant(cand.merchant)
+            if (incomingMerchantConcrete && candMerchantConcrete &&
+                !ai.merchant.contains(cand.merchant) && !cand.merchant.contains(ai.merchant)
+            ) {
+                return@filter false
+            }
+
+            // Require positive repost similarity: exact normalized sanitized text match, OR (for SMS only)
+            // same bank + same card tail + same body minute with no balance conflict.
+            val candNormText = normalizeSmsRepushText(cand.sanitizedText)
+            val exactTextMatch = incomingNormText.isNotBlank() && incomingNormText == candNormText
+            val candBank = extractCanonicalBankName(cand.paymentMethod, cand.sanitizedText, existingSources)
+            val candEventTimeMs = matchingSrc.sourceEventTimeMs ?: cand.occurredAtMs
+            val sameSmsBankMinuteRepost = primarySrc.sourceType == "sms" &&
+                incomingBank != null && candBank == incomingBank &&
+                incomingTail != null && candTail == incomingTail &&
+                abs(incomingEventTimeMs - candEventTimeMs) < 60_000L
+            exactTextMatch || sameSmsBankMinuteRepost
+        }
+        return candidates.minByOrNull { abs(it.occurredAtMs - payload.createdAtMs) }
+    }
+
     private fun tryAutoMergeHighConfidenceCrossChannel(
         payload: MergedPayload,
         ai: AiParseResult,
@@ -4020,43 +5008,95 @@ class LedgerEngine(
         if (target.id != allActiveExpensesInWindow.single().id) return null
         if (target.status != TxStatus.RECORDED && target.status != TxStatus.NEEDS_REVIEW) return null
 
+        // Do NOT auto-merge into a target whose own bill identity/validity is unresolved
+        // (e.g. ambiguous amounts, AI noise suspect, same-channel repost review, or untyped NEEDS_REVIEW);
+        // keep as independent candidate for explicit user review instead.
+        if (target.status == TxStatus.NEEDS_REVIEW && hasUnresolvedOwnTargetReview(target)) {
+            return null
+        }
+
+        // Proxy / family-card / unknown-FX redline: never give 5A positive auto-merge evidence
+        val incomingDecisionText = payload.decisionTextForHints.ifBlank { payload.sanitizedText }
+        if (hasProxyOrFamilyCardCue(incomingDecisionText) || hasProxyOrFamilyCardCue(target.sanitizedText)) {
+            return null
+        }
+        if (target.settlementIsEstimated || (payload.settlementCandidate?.isEstimated == true)) {
+            return null
+        }
+
         val existingPaired = store.listSourcesForTransaction(target.id)
         val existingSources = existingPaired.map { it.first }
-        val incomingTail = extractAnyCardTail(ai.paymentMethod, payload.sanitizedText, sources)
+        // Never allow legacy zero-source rows to auto-pass 5A weak-evidence merge
+        if (existingSources.isEmpty() || target.legacyMissingSources) return null
+
+        val incomingTail = extractAnyCardTail(ai.paymentMethod, incomingDecisionText, sources)
         val candTail = extractAnyCardTail(target.paymentMethod, target.sanitizedText, existingSources)
-        val incomingBank = extractCanonicalBankName(ai.paymentMethod, payload.sanitizedText, sources)
+        val incomingBank = extractCanonicalBankName(ai.paymentMethod, incomingDecisionText, sources)
         val candBank = extractCanonicalBankName(target.paymentMethod, target.sanitizedText, existingSources)
         val incomingEventTimeMs = sources.firstNotNullOfOrNull { it.sourceEventTimeMs } ?: payload.createdAtMs
         val candEventTimeMs = existingSources.firstNotNullOfOrNull { it.sourceEventTimeMs } ?: target.occurredAtMs
         val arrivalDelta = abs(payload.createdAtMs - target.occurredAtMs)
-        val bodyMinuteDelta = abs(incomingEventTimeMs - candEventTimeMs)
 
         val incomingMerchantConcrete = !isAcquirerOrBankGenericMerchant(ai.merchant)
         val candMerchantConcrete = !isAcquirerOrBankGenericMerchant(target.merchant)
         val atLeastOneGeneric = !incomingMerchantConcrete || !candMerchantConcrete
 
         val incomingRoleSet = sources.map { classifyChannelRole(it.appPackage, it.appName, it.sourceType) }.toSet()
-        val existingRoleSet = if (existingSources.isNotEmpty()) {
-            existingSources.map { classifyChannelRole(it.appPackage, it.appName, it.sourceType) }.toSet()
-        } else {
-            target.sourceChannels.map { ch -> classifyChannelRole("", ch, "notification") }.toSet()
-        }
+        val existingRoleSet = existingSources.map { classifyChannelRole(it.appPackage, it.appName, it.sourceType) }.toSet()
         val incomingIsWallet = ChannelRole.PAYMENT_APP in incomingRoleSet
         val existingIsWallet = ChannelRole.PAYMENT_APP in existingRoleSet
         val incomingIsBank = ChannelRole.BANK_APP in incomingRoleSet || ChannelRole.SMS in incomingRoleSet
         val existingIsBank = ChannelRole.BANK_APP in existingRoleSet || ChannelRole.SMS in existingRoleSet
 
-        // Positive local evidence #1: Bank <-> Bank SAME canonical bank AND SAME 4-digit card tail
-        // (prevents cross-bank same-tail collision AND forces Wallet<->Bank pairs through strict gateway+funding checks)
-        val sameBankAndCardPositive = incomingIsBank &&
-            existingIsBank &&
-            !incomingIsWallet &&
-            !existingIsWallet &&
-            incomingBank != null &&
-            candBank != null &&
-            incomingBank == candBank &&
-            incomingTail != null &&
-            candTail == incomingTail
+        // Hard duplicate bank-role veto BEFORE BOTH positive-evidence branches (pairedBankEvidence & walletBankPositive):
+        // Prevents a second SMS (even from a different SMS package) or a second BANK_APP notification from
+        // auto-merging into a mixed [Wallet + Bank] transaction via walletBankPositive!
+        val hasDuplicateBankRole =
+            (ChannelRole.SMS in incomingRoleSet && ChannelRole.SMS in existingRoleSet) ||
+            (ChannelRole.BANK_APP in incomingRoleSet && ChannelRole.BANK_APP in existingRoleSet)
+        if (hasDuplicateBankRole) return null
+
+        // Positive local evidence #1 (5A single-source BANK_APP <-> SMS):
+        // Allows target to already contain PAYMENT_APP (e.g. [Alipay + SMS] <- CCB App), while strictly requiring:
+        // - incoming is pure single-source bank (not wallet);
+        // - no duplicate bank role already present on target (SMS<->SMS or BANK_APP<->BANK_APP rejected);
+        // - ONE single confirmed bank source on target independently provides matching (canonicalBank, cardTail,
+        //   sourceEventTimeMs) without borrowing fields across group sources;
+        // - strict exact balance equality when both balances exist (!= 0L rejects).
+        val incomingSingleBankList = extractSingleBankSourceEvidences(sources, ai.paymentMethod, incomingDecisionText)
+        val targetSingleBankList = extractSingleBankSourceEvidences(
+            sources = existingSources,
+            singleSourcePaymentMethodFallback = if (existingSources.size == 1) target.paymentMethod else "",
+            singleSourceTextFallback = if (existingSources.size == 1) target.sanitizedText else ""
+        )
+        val pairedBankEvidence: Pair<SingleBankSourceEvidence, SingleBankSourceEvidence>? =
+            if (!incomingIsWallet && incomingSingleBankList.size == 1 && target.status == TxStatus.RECORDED) {
+                val incBankEv = incomingSingleBankList.single()
+                val sameRoleAlreadyOnTarget = existingSources.any {
+                    classifyChannelRole(it.appPackage, it.appName, it.sourceType) == incBankEv.role
+                }
+                val complementaryRole = if (incBankEv.role == ChannelRole.SMS) ChannelRole.BANK_APP else ChannelRole.SMS
+                val targetComplementary = targetSingleBankList.filter { it.role == complementaryRole }
+                if (!sameRoleAlreadyOnTarget && targetComplementary.size == 1) {
+                    val tgtBankEv = targetComplementary.single()
+                    val bankAndTailMatch = incBankEv.canonicalBank == tgtBankEv.canonicalBank &&
+                        incBankEv.cardTail == tgtBankEv.cardTail
+                    val balanceConflict = incBankEv.balanceMinor != null &&
+                        tgtBankEv.balanceMinor != null &&
+                        incBankEv.balanceMinor != tgtBankEv.balanceMinor
+                    if (bankAndTailMatch && !balanceConflict) incBankEv to tgtBankEv else null
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+        val sameBankAndCardPositive = pairedBankEvidence != null
+        val bodyMinuteDelta = if (pairedBankEvidence != null) {
+            abs(pairedBankEvidence.first.eventTimeMs - pairedBankEvidence.second.eventTimeMs)
+        } else {
+            abs(incomingEventTimeMs - candEventTimeMs)
+        }
 
         // Positive local evidence #2: Wallet <-> Bank MUST prove gateway/account/concrete-merchant binding
         // (never treats missing bank merchant or model score alone as positive evidence!)
@@ -4064,7 +5104,7 @@ class LedgerEngine(
             incomingIsWallet && existingIsBank -> hasPositiveWalletBankBinding(
                 walletSources = sources,
                 walletPaymentMethod = ai.paymentMethod,
-                walletText = payload.sanitizedText,
+                walletText = incomingDecisionText,
                 walletMerchant = ai.merchant,
                 walletBank = incomingBank,
                 walletTail = incomingTail,
@@ -4080,7 +5120,7 @@ class LedgerEngine(
                 walletMerchant = target.merchant,
                 walletBank = candBank,
                 walletTail = candTail,
-                bankText = payload.sanitizedText,
+                bankText = incomingDecisionText,
                 bankMerchant = ai.merchant,
                 bankName = incomingBank,
                 bankTail = incomingTail
@@ -4136,11 +5176,8 @@ class LedgerEngine(
             else -> "通道匹配+AI审单确认"
         }
         val incomingChText = payload.sourceChannels.joinToString("+").ifBlank { "跨渠道" }
-        val finalStatus = if (target.status == TxStatus.NEEDS_REVIEW && target.relatedTxId.isNullOrBlank()) {
-            TxStatus.RECORDED
-        } else {
-            target.status
-        }
+        // NEVER silently clear target's existing NEEDS_REVIEW status during auto-merge!
+        val finalStatus = target.status
         val updatedTarget = target.copy(
             direction = finalDirection,
             merchant = finalMerchant,
@@ -4155,6 +5192,17 @@ class LedgerEngine(
             revision = target.revision + 1,
             aiReasoning = "${target.aiReasoning} [自动合并跨渠道来源:$incomingChText($evidenceLabel)，保留双来源可一键拆回]"
         )
+
+        // Check if target already has a unique active causal parent boundary at (target.id, target.revision)
+        // so chained auto-merges (e.g. M1 -> M2) can be cleanly split back layer-by-layer (S2 -> S1).
+        val priorChanges = store.listChanges(Int.MAX_VALUE)
+        val (_, activeParentAuths) = resolveCausalBoundaryForPrimary(target.id, target.revision, priorChanges)
+        val parentBoundaryOpId = if (activeParentAuths.size == 1) {
+            val parentLookup = findMatchingMergeBoundaryRestore(target, existingPaired.map { it.second })
+            if (parentLookup is MergeBoundaryLookup.ExactMatch) parentLookup.boundaryOpId else null
+        } else {
+            null
+        }
 
         val incomingStandaloneTx = Transaction(
             id = payload.groupId,
@@ -4205,6 +5253,7 @@ class LedgerEngine(
         }
         val priorLinks = existingPaired.map { it.second }
         val allBoundaryRestoreLinks = priorLinks + incomingStandaloneLinks
+        val postMergeLinks = priorLinks + newLinks
         val change = TransactionChange(
             opType = ChangeOpType.MERGE,
             affectedTxIds = listOf(target.id, incomingStandaloneTx.id),
@@ -4212,6 +5261,24 @@ class LedgerEngine(
             afterRevisions = mapOf(target.id to updatedTarget.revision),
             inversePayloadJson = JSONObject().apply {
                 put("mergeBoundary", true)
+                put("boundarySchema", 2)
+                put("primaryTxId", target.id)
+                put("incomingTxId", incomingStandaloneTx.id)
+                put("expectedIncomingStatus", "ABSENT")
+                if (!parentBoundaryOpId.isNullOrBlank()) {
+                    put("parentBoundaryOpId", parentBoundaryOpId)
+                }
+                put("postMergeTx", BackupCodec.txToJson(updatedTarget))
+                put("postMergeLinks", JSONArray().apply {
+                    for (l in postMergeLinks) {
+                        put(JSONObject().apply {
+                            put("transactionId", l.transactionId)
+                            put("sourceId", l.sourceId)
+                            put("linkRole", l.linkRole.name)
+                            put("candidateId", l.candidateId ?: JSONObject.NULL)
+                        })
+                    }
+                })
                 put("transactions", JSONArray().apply {
                     put(BackupCodec.txToJson(target))
                     put(BackupCodec.txToJson(incomingStandaloneTx))
@@ -4241,10 +5308,59 @@ class LedgerEngine(
             change = change
         )
         store.addLog(
-            "CROSS_CHANNEL_AUTO_MERGE",
+            "AUTO_MERGE",
             "自动合并跨渠道重复来源($incomingChText / $evidenceLabel)至账单(${updatedTarget.id.take(8)} ${updatedTarget.merchant})，已保留原始证据可一键拆回"
         )
         return updatedTarget
+    }
+
+    private fun hasUnresolvedOwnTargetReview(target: Transaction): Boolean {
+        if (target.status != TxStatus.NEEDS_REVIEW) return false
+        if (target.relatedTxId.isNullOrBlank()) return true
+        val r = target.aiReasoning
+        return listOf("模糊", "歧义", "多个", "非动账", "疑似重推", "差额").any { r.contains(it) }
+    }
+
+    private fun hasProxyOrFamilyCardCue(text: String): Boolean {
+        return listOf("亲属卡", "代付", "好友代付", "帮付", "他人代付").any { text.contains(it) }
+    }
+
+    /**
+     * Extracts per-source bank evidence strictly from each individual BANK_APP or SMS source
+     * (never borrowing canonical bank name, card tail, or timestamp across different sources in a group).
+     */
+    private fun extractSingleBankSourceEvidences(
+        sources: List<TransactionSource>,
+        singleSourcePaymentMethodFallback: String,
+        singleSourceTextFallback: String
+    ): List<SingleBankSourceEvidence> {
+        val out = mutableListOf<SingleBankSourceEvidence>()
+        val allowTextFallback = sources.size == 1
+        for (src in sources) {
+            val role = classifyChannelRole(src.appPackage, src.appName, src.sourceType)
+            if (role != ChannelRole.BANK_APP && role != ChannelRole.SMS) continue
+            val bank = extractCanonicalBankName(
+                paymentMethod = if (allowTextFallback) singleSourcePaymentMethodFallback else src.channelLabel,
+                fallbackText = if (allowTextFallback) singleSourceTextFallback else "",
+                sources = listOf(src)
+            ) ?: continue
+            val tail = (src.cardTail?.takeIf { it.length == 4 }
+                ?: if (allowTextFallback) extractSelfAndCounterpartyTails(singleSourcePaymentMethodFallback, singleSourceTextFallback).first else null)
+                ?: continue
+            val eventTime = src.sourceEventTimeMs ?: src.observedAtMs
+            val bal = src.amountCandidates.firstOrNull { it.role == AmountRole.BALANCE }?.amountMinor
+            out.add(
+                SingleBankSourceEvidence(
+                    source = src,
+                    role = role,
+                    canonicalBank = bank,
+                    cardTail = tail,
+                    eventTimeMs = eventTime,
+                    balanceMinor = bal
+                )
+            )
+        }
+        return out
     }
 
     private fun hasPositiveWalletBankBinding(
@@ -4335,6 +5451,74 @@ class LedgerEngine(
         }
     }
 
+    /**
+     * Computes suspect-duplicate expense deduction strictly from verifiable duplicate-suspect edges
+     * within the SAME month, SAME currency, and SAME scale.
+     * - Rejects non-duplicate relatedTxId uses (refund parent, split funding, internal transfer, untyped legacy links).
+     * - Never deducts across transitive chains (A->B->C) or cycles (A<->B) because A≈B and B≈C does NOT imply A≈C.
+     * - Only strictly 1-to-1 unambiguous duplicate edges pointing to an active RECORDED anchor are deducted.
+     */
+    private fun computeVerifiedSuspectDuplicateExpenseMinor(
+        monthlyActiveCurrencyTxs: List<Transaction>,
+        expectedScale: Int
+    ): Long {
+        val expenseById = monthlyActiveCurrencyTxs
+            .filter { it.direction == TxDirection.EXPENSE && it.scale == expectedScale }
+            .associateBy { it.id }
+        if (expenseById.size < 2) return 0L
+
+        val verifiedEdges = mutableListOf<Pair<Transaction, Transaction>>()
+        for (tx in expenseById.values) {
+            if (tx.status != TxStatus.NEEDS_REVIEW) continue
+            val targetId = tx.relatedTxId?.takeIf { it.isNotBlank() } ?: continue
+            if (targetId == tx.id) continue
+            if (!isExplicitSuspectDuplicateReview(tx)) continue
+            val target = expenseById[targetId] ?: continue
+            if (target.amountMinor != tx.amountMinor) continue
+            if (target.currency != tx.currency || target.scale != tx.scale) continue
+            verifiedEdges.add(tx to target)
+        }
+        if (verifiedEdges.isEmpty()) return 0L
+
+        val outCount = HashMap<String, Int>()
+        val inCount = HashMap<String, Int>()
+        for ((from, to) in verifiedEdges) {
+            outCount[from.id] = (outCount[from.id] ?: 0) + 1
+            inCount[to.id] = (inCount[to.id] ?: 0) + 1
+        }
+
+        // Strict non-transitive, cycle-free, unambiguous 1-to-1 duplicate pairs:
+        // source has no incoming edges (not a chain midpoint / cycle), target is RECORDED with no outgoing
+        // edges and exactly 1 incoming suspect edge (so 3 same-amount expenses never over-deduct).
+        var deducted = 0L
+        for ((from, to) in verifiedEdges) {
+            val fromIn = inCount[from.id] ?: 0
+            val toOut = outCount[to.id] ?: 0
+            val toIn = inCount[to.id] ?: 0
+            if (fromIn == 0 && to.status == TxStatus.RECORDED && toOut == 0 && toIn == 1) {
+                deducted += from.amountMinor
+            }
+        }
+        return deducted
+    }
+
+    private fun isExplicitSuspectDuplicateReview(tx: Transaction): Boolean {
+        val reason = tx.aiReasoning
+        if (reason.isBlank()) return false
+        return SUSPECT_DUPLICATE_REASON_MARKERS.any { reason.contains(it) }
+    }
+
+    private fun hasNonSelfConcreteTransferCounterparty(merchant: String, profile: UserProfile): Boolean {
+        val trimmed = merchant.trim()
+        if (trimmed.length < 2) return false
+        if (isAcquirerOrBankGenericMerchant(trimmed)) return false
+        if (trimmed in setOf("转账", "跨行转账", "汇款", "银行转账", "本人内部账户", "本人账户")) return false
+        if (trimmed.contains("[本人姓名]") || trimmed.contains("[本人昵称]")) return false
+        val ownNames = (listOf(profile.realName) + profile.aliases).map { it.trim() }.filter { it.isNotBlank() }
+        if (ownNames.any { trimmed == it || trimmed.contains(it) }) return false
+        return true
+    }
+
     private fun extractAnyCardTail(
         paymentMethod: String,
         fallbackText: String,
@@ -4342,23 +5526,45 @@ class LedgerEngine(
     ): String? {
         extractOwnCardTail(paymentMethod, fallbackText)?.let { return it }
         sources.firstNotNullOfOrNull { it.cardTail?.takeIf { t -> t.length == 4 } }?.let { return it }
-        val m = Regex("""[（(](?:尾号)?(\d{4})[)）]""").find(paymentMethod)
-        return m?.groupValues?.getOrNull(1)
+        return extractSelfAndCounterpartyTails(paymentMethod, fallbackText).first
     }
 
     private fun extractOwnCardTail(paymentMethod: String, fallbackText: String = ""): String? {
-        val combined = "$paymentMethod $fallbackText"
-        return profile.ownCardTails.firstOrNull { tail ->
-            val t = tail.trim()
-            t.isNotEmpty() && Regex("""(?<!\d)${Regex.escape(t)}(?!\d)""").containsMatchIn(combined)
+        val ownSet = profile.ownCardTails.map { it.trim() }.filter { it.length == 4 && it.all(Char::isDigit) }.toSet()
+        if (ownSet.isEmpty()) return null
+
+        // 1. Syntax-role-aware self account tail (completely independent of ownCardTails list order)
+        val (selfTail, _) = extractSelfAndCounterpartyTails(paymentMethod, fallbackText)
+        if (selfTail != null && selfTail in ownSet) {
+            return selfTail
         }
+
+        // 2. Fallback only when no syntactic self-tail was found: collect own tails NOT in counterparty slots
+        //    and accept ONLY if uniquely matched (never picking arbitrarily by ownCardTails order).
+        val combined = "$paymentMethod $fallbackText"
+        val counterpartyRanges = COUNTERPARTY_TAIL_REGEX.findAll(combined).map { it.range }.toList()
+        val matchedOwn = LinkedHashSet<String>()
+        for (tail in ownSet) {
+            val regex = Regex("""(?<!\d)${Regex.escape(tail)}(?!\d)""")
+            for (m in regex.findAll(combined)) {
+                val insideCounterparty = counterpartyRanges.any { m.range.first >= it.first && m.range.last <= it.last }
+                if (!insideCounterparty) {
+                    matchedOwn.add(tail)
+                }
+            }
+        }
+        return if (matchedOwn.size == 1) matchedOwn.first() else null
     }
 
     companion object {
         private const val BILL_RECONCILE_WINDOW_MS = 180_000L
         private const val CROSS_CHANNEL_DEDUP_WINDOW_MS = 300_000L
         private const val SMS_EXACT_DEDUP_WINDOW_MS = 60_000L
+        private const val SAME_CHANNEL_REPOST_WINDOW_MS = 60_000L
         private const val MAX_SMS_EXACT_DEDUP_ENTRIES = 256
+        private const val MAX_RECENT_SMS_SHAPE_META = 64
+        private const val MAX_SMS_SHAPE_DIAG_PER_PROCESS = 32
+        private const val SMS_SHAPE_DIAG_RATE_LIMIT_MS = 5_000L
 
         private val BANK_NAME_REGEX = Regex("""(中国建设银行|建设银行|中国工商银行|工商银行|中国农业银行|农业银行|中国银行|交通银行|招商银行|邮储银行|邮政储蓄银行|平安银行|中信银行|光大银行|民生银行|兴业银行|浦发银行|广发银行|华夏银行|北京银行|上海银行|宁波银行|江苏银行)""")
         private val BANK_BODY_TIME_CN_REGEX = Regex("""(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日\s*(\d{1,2})[:：时](\d{1,2})分?""")
@@ -4438,16 +5644,99 @@ class LedgerEngine(
 
         private val DIGIT_REGEX = Regex("""\d""")
         private val CARD_TAIL_REGEX = Regex("""(?:(?:尾号|卡号)为?|\*{2,4})\s*(?:\d{8,15})?(\d{4})(?!\d)""")
-        private val BANK_ACCOUNT_TAIL_REGEX = Regex("""(?:您|贵)?(?:储蓄|借记|信用|活期)?账户\s*(\d{4})(?!\d)""")
+        private val BANK_ACCOUNT_TAIL_REGEX = Regex("""(?:您|贵)?(?:的)?(?:储蓄|借记|信用|活期|银行)?账户(?:尾号|为)?\s*(?:\*{2,4})?(\d{4})(?!\d)""")
+        private val SELF_SUBJECT_TAIL_REGEX = Regex("""(?:您|贵)(?:的)?(?:储蓄|借记|信用|活期|银行)?(?:账户|卡)?(?:尾号|卡号)?为?\s*(?:\*{2,4})?(\d{4})(?!\d)""")
+        private val COUNTERPARTY_TAIL_REGEX = Regex("""(?:向|给|对方|收款方|收款人|转至|转入至|转到|汇至|汇入|来自对方)[^，。;；\n]{0,12}?(?:(?:尾号|卡号|账户)为?|\*{2,4})\s*(?:\d{8,15})?(\d{4})(?!\d)""")
+        private val TRUSTED_PAYMENT_METHOD_FIELD_REGEX = Regex("""(?:付款方式|支付方式)[：:]\s*([^，。;；\n]+)""")
+        private val PAREN_FOUR_DIGIT_REGEX = Regex("""[（(](?:尾号)?(\d{4})[)）]""")
+        private val EXPIRY_YEAR_PAREN_REGEX = Regex("""(?:有效期|有效|到期|期限)\s*[（(]?\s*\d{4}|[（(]\s*\d{4}\s*(?:年|年有效|到期)""")
         private val BANK_SMS_HEADER_REGEX = Regex("""【[^】]{0,12}银行】""")
+        private val SUSPECT_DUPLICATE_REASON_MARKERS = listOf(
+            "5分钟内存在同额跨渠道记录",
+            "短窗内存在同渠道同额疑似重推",
+            GatekeeperReasonCode.SAME_PURCHASE_CROSS_CHANNEL.localSummary,
+            "屏幕抓屏与既有账单同额待核对"
+        )
+
+        internal fun extractSelfAndCounterpartyTails(paymentMethod: String, text: String): Pair<String?, String?> {
+            val counterpartyMatches = COUNTERPARTY_TAIL_REGEX.findAll(text).toList()
+            val counterpartyTail = counterpartyMatches.firstOrNull()?.groupValues?.getOrNull(1)
+            val counterpartyRanges = counterpartyMatches.map { it.range }
+
+            // 1. Explicit paymentMethod card tail (e.g., "建设银行(0060)" / "招商银行(尾号0060)")
+            val pmTail = extractTrustedParenthesizedCardTailFromMethod(paymentMethod)
+                ?: CARD_TAIL_REGEX.find(paymentMethod)?.groupValues?.getOrNull(1)
+            if (pmTail != null) {
+                return pmTail to counterpartyTail
+            }
+
+            // 2. Explicit self-subject tail in text (e.g. "您账户0060向尾号9988转账" / "对方尾号9988转入您账户0060")
+            SELF_SUBJECT_TAIL_REGEX.find(text)?.let { m ->
+                val insideCounterparty = counterpartyRanges.any { m.range.first >= it.first && m.range.last <= it.last }
+                if (!insideCounterparty) {
+                    return m.groupValues[1] to counterpartyTail
+                }
+            }
+
+            // 3. Bank account tail outside counterparty spans
+            for (m in BANK_ACCOUNT_TAIL_REGEX.findAll(text)) {
+                val insideCounterparty = counterpartyRanges.any { m.range.first >= it.first && m.range.last <= it.last }
+                if (!insideCounterparty) {
+                    return m.groupValues[1] to counterpartyTail
+                }
+            }
+
+            // 4. General card tail outside counterparty spans
+            for (m in CARD_TAIL_REGEX.findAll(text)) {
+                val insideCounterparty = counterpartyRanges.any { m.range.first >= it.first && m.range.last <= it.last }
+                if (!insideCounterparty) {
+                    return m.groupValues[1] to counterpartyTail
+                }
+            }
+            return null to counterpartyTail
+        }
+
+        internal fun extractTrustedParenthesizedCardTailFromMethod(paymentMethodField: String): String? {
+            val trimmed = paymentMethodField.trim()
+            if (trimmed.isEmpty()) return null
+            // Reject mixed card + wallet/balance funding
+            val hasMixedSep = trimmed.contains("+") || trimmed.contains("＋") || trimmed.contains("组合")
+            val hasWalletMix = listOf("余额", "零钱", "花呗", "余额宝", "零钱通").any { trimmed.contains(it) }
+            if (hasMixedSep && hasWalletMix) return null
+            val hasBankContext = extractBankNameFromText("", trimmed) != null ||
+                listOf("建行", "工行", "农行", "中行", "交行", "招行", "邮储", "储蓄卡", "借记卡", "信用卡").any { trimmed.contains(it) }
+            if (!hasBankContext) return null
+            if (EXPIRY_YEAR_PAREN_REGEX.containsMatchIn(trimmed)) return null
+            val matches = PAREN_FOUR_DIGIT_REGEX.findAll(trimmed)
+                .map { it.groupValues[1] }
+                .distinct()
+                .toList()
+            return if (matches.size == 1) matches.first() else null
+        }
 
         private fun extractCardTail(notif: RawNotification, text: String): String? {
-            CARD_TAIL_REGEX.find(text)?.groupValues?.getOrNull(1)?.let { return it }
+            // 1. Trusted accessibility payment-success page parsed "付款方式/支付方式" field
+            if (notif.sourceType == ScreenBillParser.SOURCE_TYPE_ACCESSIBILITY) {
+                val pmField = TRUSTED_PAYMENT_METHOD_FIELD_REGEX.find(text)?.groupValues?.getOrNull(1)
+                if (!pmField.isNullOrBlank()) {
+                    extractTrustedParenthesizedCardTailFromMethod(pmField)?.let { return it }
+                }
+            }
+
+            // 2. Syntax-role-aware self account tail (prioritizes self subject over counterparty tail)
             val hasExplicitBankContext = notif.appName.contains("银行") ||
                 notif.title.contains("银行") ||
-                BANK_SMS_HEADER_REGEX.containsMatchIn(text)
-            if (!hasExplicitBankContext) return null
-            return BANK_ACCOUNT_TAIL_REGEX.find(text)?.groupValues?.getOrNull(1)
+                BANK_SMS_HEADER_REGEX.containsMatchIn(text) ||
+                extractBankNameFromText("", text) != null
+            val (selfTail, _) = extractSelfAndCounterpartyTails("", text)
+            if (selfTail != null) {
+                // If matched via BANK_ACCOUNT_TAIL_REGEX without CARD_TAIL_REGEX, require bank context
+                val hasCardMarker = CARD_TAIL_REGEX.containsMatchIn(text) || SELF_SUBJECT_TAIL_REGEX.containsMatchIn(text)
+                if (hasCardMarker || hasExplicitBankContext) {
+                    return selfTail
+                }
+            }
+            return null
         }
         private val TRANSFER_SEMANTIC_WORDS = listOf("转入", "转出", "转账", "汇款", "跨行")
         private val BARE_WECHAT_PAY_BRAND_REGEX = Regex("""微信支付(?!凭证|成功)""")
@@ -4561,6 +5850,7 @@ class LedgerEngine(
             "微信支付凭证", "付款成功", "支付成功", "已支付", "成功支付", "已付款", "已付",
             "扣款成功", "已扣款", "已扣", "实际扣款", "已自动扣款", "本次扣款", "本次已扣",
             "已消费", "消费成功", "已支取", "已划扣", "已代扣",
+            "已还款", "还款成功",
             "已入账", "入账成功", "已存入", "存入人民币", "到账人民币",
             "代发工资", "工资入账", "代发薪资", "薪资入账", "发薪入账",
             "收款成功", "收款到账", "已收款", "退款成功", "已退款", "已退回", "原路退回"
@@ -4569,6 +5859,7 @@ class LedgerEngine(
         private val REAL_VOUCHER_OVERRIDE_KEYWORDS = listOf(
             "微信支付凭证", "付款成功", "支付成功", "已支付", "成功支付", "已付款",
             "扣款成功", "已扣款", "实际扣款", "自动续费扣款", "免密扣款", "已自动扣款", "本次扣款", "本次已扣",
+            "已还款", "还款成功",
             "代发工资", "工资入账", "代发薪资", "薪资入账", "发薪入账", "到账人民币",
             "已入账", "入账成功", "已存入", "存入人民币", "转账入账", "汇款入账", "收款到账", "收款成功",
             "退款成功", "分期购机", "另收手续费"
