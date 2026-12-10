@@ -335,6 +335,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         bindViews()
+        app.personalDiag.attachMainUi(this, findViewById(R.id.mainRoot), 1)
         setupWindowInsets()
         setupListeners()
         requestPostNotificationIfNeeded()
@@ -481,7 +482,18 @@ class MainActivity : AppCompatActivity() {
                 .setPositiveButton("清空") { _, _ ->
                     app.appScope.launch {
                         app.diagnosticLogs.clear()
-                        app.engine.clearAllData()
+                        val diagCleared = app.engine.clearAllDataWithDiagResult()
+                        if (!diagCleared) {
+                            withContext(Dispatchers.Main) {
+                                if (!isDestroyed && !isFinishing) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "账本已清空，但个人诊断存储清盘失败，请在顶部状态条重试清空",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
                     }
                 }
                 .setNegativeButton("取消", null)
@@ -622,6 +634,7 @@ class MainActivity : AppCompatActivity() {
         }
         tvServiceStatus.text = "$connText · $screenText | $engineStatusLabel" +
             if (bufCount > 0) " | 缓冲($bufCount)" else ""
+        app.personalDiag.refreshMainUi()
 
         val coreReadyCount = (if (notifGranted) 1 else 0) + (if (batteryExempt) 1 else 0)
         btnPermissionPipeline.text = if (coreReadyCount == 2) "权限已就绪 ✓" else "配权限 ($coreReadyCount/2)"
@@ -2253,7 +2266,12 @@ class MainActivity : AppCompatActivity() {
                                             "新增入账：${report.insertedCount} 笔\n" +
                                             "补全已有：${report.backfilledCount} 笔\n" +
                                             "重复跳过：${report.skippedDuplicateCount} 笔\n" +
-                                            "待核对：${report.needsReviewCount} 笔"
+                                            "待核对：${report.needsReviewCount} 笔" +
+                                            if (report.skippedUnsupportedCurrencyCount > 0) {
+                                                "\n非人民币/币种冲突跳过：${report.skippedUnsupportedCurrencyCount} 行"
+                                            } else {
+                                                ""
+                                            }
                                     )
                                     .setPositiveButton("确定", null)
                                     .show()
@@ -2715,6 +2733,9 @@ class MainActivity : AppCompatActivity() {
             appendLine("• 跳过非成交：${report.skippedNonCompletedCount} 笔（未付款/关闭等）")
             if (report.skippedMalformedCount > 0) {
                 appendLine("• 格式异常跳过：${report.skippedMalformedCount} 行（日期或金额格式无效）")
+            }
+            if (report.skippedUnsupportedCurrencyCount > 0) {
+                appendLine("• 不支持币种/币种冲突跳过：${report.skippedUnsupportedCurrencyCount} 行（当前仅支持人民币 CNY）")
             }
             if (report.needsReviewCount > 0) {
                 appendLine("• 待核对：${report.needsReviewCount} 笔（含疑似与既有通知重复的记录；点主账本「待核对」可一键合并回填或确认独立）")

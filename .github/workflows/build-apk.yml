@@ -55,7 +55,27 @@ jobs:
           print(f"Verified total unit tests passed: {total}")
           PY
 
-      - name: Build Debug APK (Coexists with Release via .debug suffix, Zero Baked Keys)
+      - name: Run PersonalDebug Variant Synthetic Unit Tests (No APK Upload)
+        run: |
+          gradle testPersonalDebugUnitTest --stacktrace
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("app/build/test-results/testPersonalDebugUnitTest/TEST-*.xml"))
+          assert files, "No personalDebug test XML files generated"
+          total = 0
+          for f in files:
+              root = ET.parse(f).getroot()
+              tests = int(root.get("tests", 0))
+              failures = int(root.get("failures", 0))
+              errors = int(root.get("errors", 0))
+              skipped = int(root.get("skipped", 0))
+              assert failures == 0 and errors == 0, f"PersonalDebug test failure in {f}"
+              total += (tests - skipped)
+          assert total > 0
+          print(f"Verified total personalDebug unit tests passed: {total}")
+          PY
+
+      - name: Build Debug APK (Coexists with Release via .debug suffix, Zero Baked Keys & Zero PersonalDiag)
         run: |
           gradle assembleDebug --no-build-cache --no-configuration-cache
           python3 - <<'PY'
@@ -64,9 +84,25 @@ jobs:
           with open(apk_path, "rb") as f:
               print("Debug APK File SHA-256:", hashlib.sha256(f.read()).hexdigest())
           key_pattern = re.compile(rb"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}")
+          forbidden_personal_markers = [
+              b"PersonalRawDiagnosticStore",
+              b"PersonalRawCapturePolicy",
+              b"PersonalRawDiagnosticController",
+              b"wallet_watcher_personal_diag_v1",
+              b"ww-personal-diag-v1",
+              b"personal_diag",
+              b"records.enc",
+              b"wallet_watcher_personal_diag_",
+          ]
           with zipfile.ZipFile(apk_path) as apk:
               dex_blobs = [apk.read(n) for n in apk.namelist() if n.endswith(".dex")]
+              manifest_blob = apk.read("AndroidManifest.xml")
+              assert dex_blobs, "No DEX files found in Debug APK"
               assert not any(key_pattern.search(blob) for blob in dex_blobs), "Unexpected API key pattern found in DEX"
+              for marker in forbidden_personal_markers:
+                  assert not any(marker in blob for blob in dex_blobs), f"Forbidden personalDebug marker {marker!r} found in public Debug DEX"
+                  assert marker not in manifest_blob, f"Forbidden personalDebug marker {marker!r} found in public Debug Manifest"
+          print("Verified public Debug APK: zero API keys and zero personalDebug markers in DEX/Manifest.")
           PY
 
       - name: Upload Debug APK

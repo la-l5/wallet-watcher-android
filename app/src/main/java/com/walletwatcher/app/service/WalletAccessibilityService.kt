@@ -130,6 +130,7 @@ class WalletAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         markBoundLifecycle()
         app.isAccessibilityConnected = true
+        app.personalDiag.onServiceLifecycle("ACCESSIBILITY", "CONNECTED")
         app.engine.store.addLog(
             "ACCESSIBILITY",
             "只读屏幕增强已开启（仅监听微信/支付宝支付、收款与账单详情页，无模拟点击权限）"
@@ -141,6 +142,7 @@ class WalletAccessibilityService : AccessibilityService() {
         handleUnbindLifecycle()
         appOrNull?.let {
             it.isAccessibilityConnected = false
+            it.personalDiag.onServiceLifecycle("ACCESSIBILITY", "UNBIND")
             it.engine.store.addLog("ACCESSIBILITY", "只读屏幕增强服务已关闭或断开")
             it.notifyServiceStateChanged()
         }
@@ -185,7 +187,8 @@ class WalletAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        // Read-only observer; nothing to interrupt.
+        // Read-only observer; record interrupt distinctly (never conflate with unbind/disconnect).
+        appOrNull?.personalDiag?.onServiceLifecycle("ACCESSIBILITY", "INTERRUPT")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -1369,6 +1372,17 @@ class WalletAccessibilityService : AccessibilityService() {
         // Strict fail-closed: discard on window mismatch, blocked window, password field, or ANY budget truncation
         if (!snapshot.isSafeToParse) {
             val stage = snapshot.rejectedReason ?: if (snapshot.texts.isEmpty()) "empty_texts" else "unsafe_snapshot"
+            if (appOrNull?.personalDiag?.isSamplingActive() == true) {
+                appOrNull?.personalDiag?.onAccessibilityOutcome(
+                    pkg = eventPackage,
+                    windowBucket = bucket,
+                    stage = stage,
+                    hasPasswordField = snapshot.hasPasswordField,
+                    isSafeToParse = false,
+                    collectedLines = emptyList(),
+                    timestampMs = nowMs
+                )
+            }
             return ScreenProcessOutcome(
                 accepted = false,
                 stage = stage,
@@ -1385,16 +1399,10 @@ class WalletAccessibilityService : AccessibilityService() {
             rawTexts = snapshot.texts,
             hasPasswordField = snapshot.hasPasswordField,
             observedAtMs = nowMs
-        ) ?: return ScreenProcessOutcome(
-            accepted = false,
-            stage = "no_anchor",
-            windowClassBucket = bucket,
-            visitedNodes = snapshot.visitedNodes,
-            textCount = snapshot.texts.size,
-            elapsedMs = snapshot.elapsedMs
         )
 
-        // Re-verify bind lifecycle & session after traversal + parse so unbind or window switch mid-scan never commits stale data
+        // Re-verify bind lifecycle & session BEFORE ANY raw diagnostic emission or ingest so unbind/window switch
+        // mid-scan NEVER leaks stale-window text into personal diagnostics or commits stale ledger data.
         if (!isBindGenerationActive(expectedBindGen) || currentSessionId() != sessionId) {
             return ScreenProcessOutcome(
                 accepted = false,
@@ -1403,6 +1411,39 @@ class WalletAccessibilityService : AccessibilityService() {
                 visitedNodes = snapshot.visitedNodes,
                 textCount = snapshot.texts.size,
                 elapsedMs = snapshot.elapsedMs
+            )
+        }
+
+        if (capture == null) {
+            if (appOrNull?.personalDiag?.isSamplingActive() == true) {
+                appOrNull?.personalDiag?.onAccessibilityOutcome(
+                    pkg = eventPackage,
+                    windowBucket = bucket,
+                    stage = "no_anchor",
+                    hasPasswordField = false,
+                    isSafeToParse = true,
+                    collectedLines = snapshot.texts,
+                    timestampMs = nowMs
+                )
+            }
+            return ScreenProcessOutcome(
+                accepted = false,
+                stage = "no_anchor",
+                windowClassBucket = bucket,
+                visitedNodes = snapshot.visitedNodes,
+                textCount = snapshot.texts.size,
+                elapsedMs = snapshot.elapsedMs
+            )
+        }
+        if (appOrNull?.personalDiag?.isSamplingActive() == true) {
+            appOrNull?.personalDiag?.onAccessibilityOutcome(
+                pkg = eventPackage,
+                windowBucket = bucket,
+                stage = "parsed_${capture.pageKind.name}",
+                hasPasswordField = false,
+                isSafeToParse = true,
+                collectedLines = snapshot.texts,
+                timestampMs = nowMs
             )
         }
 

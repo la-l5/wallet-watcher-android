@@ -63,7 +63,8 @@ data class ParsedBillDocument(
     val platform: OfficialBillPlatform,
     val rows: List<ParsedBillRow>,
     val skippedNonCompletedCount: Int,
-    val skippedMalformedCount: Int = 0
+    val skippedMalformedCount: Int = 0,
+    val skippedUnsupportedCurrencyCount: Int = 0
 )
 
 data class BillImportReport(
@@ -75,7 +76,8 @@ data class BillImportReport(
     val skippedNonCompletedCount: Int,
     val internalTransferCount: Int,
     val needsReviewCount: Int,
-    val skippedMalformedCount: Int = 0
+    val skippedMalformedCount: Int = 0,
+    val skippedUnsupportedCurrencyCount: Int = 0
 )
 
 /**
@@ -979,7 +981,11 @@ object OfficialBillImporter {
         val rawRows = ArrayList<RawExtractedRow>()
         var skippedNonCompleted = 0
         var skippedMalformed = 0
+        var skippedUnsupportedCurrency = 0
         var dataRowCount = 0
+
+        val amountHeaderKey = colMap.keys.firstOrNull { isAmountHeaderName(it) }
+        val amountHeaderCurrency = amountHeaderKey?.let { extractCurrencyFromAmountHeader(it) }
 
         for (rIdx in (headerRowIndex + 1) until rows.size) {
             val row = rows[rIdx]
@@ -1001,7 +1007,11 @@ object OfficialBillImporter {
             fun col(vararg names: String): String = colWithIndex(*names).first
 
             val (timeRaw, _) = colWithIndex("交易时间", "交易创建时间", "付款时间")
-            val (amountRaw, amountColIdx) = colWithIndex("金额(元)", "金额（元）", "金额")
+            val (amountRaw, amountColIdx) = if (amountHeaderKey != null) {
+                colWithIndex(amountHeaderKey, "金额(元)", "金额（元）", "金额")
+            } else {
+                colWithIndex("金额(元)", "金额（元）", "金额")
+            }
             val occurredAtMs = parseBillTimestampMs(timeRaw, zoneId)
             if (occurredAtMs == null) {
                 val isStructuredFooter = timeRaw.isEmpty() && SUMMARY_FOOTER_REGEX.matches(firstCell)
@@ -1017,6 +1027,29 @@ object OfficialBillImporter {
             dataRowCount++
             if (dataRowCount > maxDataRows) {
                 throw BillImportException("账单有效明细行数超过单次安全上限（${maxDataRows} 行），为防漏导已中止导入；请按时间段拆分导出后再试")
+            }
+
+            val currencyColValues = listOf("币种", "货币", "交易币种", "结算币种", "Currency", "currency")
+                .mapNotNull { name ->
+                    val idx = colMap[name] ?: return@mapNotNull null
+                    if (idx in row.indices) sanitizeBlankPlaceholder(cleanCellValue(row[idx])) else ""
+                }
+                .filter { it.isNotEmpty() }
+            val statusText = col("当前状态", "交易状态")
+            val paymentMethodRaw = sanitizeBlankPlaceholder(col("支付方式", "收/付款方式"))
+            val rawRemark = sanitizeBlankPlaceholder(col("备注"))
+
+            if (hasUnsupportedOrConflictingCurrency(
+                    amountHeaderCurrency = amountHeaderCurrency,
+                    currencyColValues = currencyColValues,
+                    amountRaw = amountRaw,
+                    statusText = statusText,
+                    paymentMethodRaw = paymentMethodRaw,
+                    rawRemark = rawRemark
+                )
+            ) {
+                skippedUnsupportedCurrency++
+                continue
             }
 
             val isNumericXlsxAmount = amountColIdx >= 0 && numericCols?.contains(amountColIdx) == true
@@ -1038,14 +1071,14 @@ object OfficialBillImporter {
                 RawExtractedRow(
                     occurredAtMs = occurredAtMs,
                     amountMinor = amountMinor,
-                    statusText = col("当前状态", "交易状态"),
+                    statusText = statusText,
                     inOut = col("收/支").trim(),
                     tradeType = col("交易类型"),
                     officialCategory = col("交易分类"),
                     rawCounterparty = sanitizeBlankPlaceholder(col("交易对方")),
                     rawItem = sanitizeBlankPlaceholder(col("商品", "商品说明", "商品名称")),
-                    paymentMethodRaw = sanitizeBlankPlaceholder(col("支付方式", "收/付款方式")),
-                    rawRemark = sanitizeBlankPlaceholder(col("备注")),
+                    paymentMethodRaw = paymentMethodRaw,
+                    rawRemark = rawRemark,
                     orderNo = sanitizeOrderId(col("交易单号", "交易订单号", "交易号")),
                     merchantOrderNo = sanitizeOrderId(col("商户单号", "商家订单号"))
                 )
@@ -1153,8 +1186,89 @@ object OfficialBillImporter {
             platform = platform,
             rows = parsed,
             skippedNonCompletedCount = skippedNonCompleted,
-            skippedMalformedCount = skippedMalformed
+            skippedMalformedCount = skippedMalformed,
+            skippedUnsupportedCurrencyCount = skippedUnsupportedCurrency
         )
+    }
+
+    private val AMOUNT_HEADER_REGEX = Regex("""^金额(?:\s*[(（]([^()（）]{1,16})[)）])?$""")
+    private val CNY_EXPLICIT_TOKENS = setOf("CNY", "RMB", "CN¥", "CN￥", "人民币", "元", "¥", "￥")
+    private val NON_CNY_CODE_OR_SYMBOL_REGEX = Regex(
+        """(?:(?<![A-Za-z])(?:USD|HKD|EUR|JPY|GBP|MOP|TWD|SGD|AUD|CAD|KRW|CHF|THB|MYR|NZD)(?![A-Za-z])|(?:US|HK|NT|AU|CA|SG|NZ|S|A|C)?\$|€|£|₩|JP¥|JP￥|美元|美金|港币|港元|欧元|日元|英镑|澳门元|葡币|新台币|台币|新加坡元|新元|澳元|加元|韩元|泰铢|瑞士法郎)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EXPLICIT_STRUCTURED_CURRENCY_LABEL_REGEX = Regex(
+        """(?:交易|结算|计价)?币种\s*[:：=]\s*([A-Za-z]{3}|人民币|美元|美金|港币|港元|欧元|日元|英镑|澳门元|新台币|台币|新加坡元|新元|澳元|加元|韩元)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CNY_SETTLED_HINT_REGEX = Regex("""(?:折合人民币|人民币结算|实付人民币|按人民币)""")
+
+    private fun isAmountHeaderName(name: String): Boolean {
+        return name == "金额(元)" || name == "金额（元）" || name == "金额" || AMOUNT_HEADER_REGEX.matches(name)
+    }
+
+    private fun extractCurrencyFromAmountHeader(header: String): String? {
+        val m = AMOUNT_HEADER_REGEX.matchEntire(header.trim()) ?: return null
+        val unit = m.groupValues[1].trim()
+        if (unit.isEmpty()) return null
+        return normalizeCurrencyToken(unit)
+    }
+
+    private fun normalizeCurrencyToken(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val up = trimmed.uppercase(Locale.US)
+        if (up in CNY_EXPLICIT_TOKENS || trimmed in CNY_EXPLICIT_TOKENS) return "CNY"
+        return up
+    }
+
+    internal fun hasUnsupportedOrConflictingCurrency(
+        amountHeaderCurrency: String?,
+        currencyColValues: List<String>,
+        amountRaw: String,
+        statusText: String = "",
+        paymentMethodRaw: String = "",
+        rawRemark: String = ""
+    ): Boolean {
+        // 1. Amount column header explicitly declares a non-CNY unit (e.g. 金额(USD))
+        if (!amountHeaderCurrency.isNullOrBlank() && amountHeaderCurrency != "CNY") {
+            return true
+        }
+
+        // 2. EVERY non-empty currency column (币种 / 交易币种 / 结算币种 / Currency) must agree on CNY
+        for (rawCol in currencyColValues) {
+            val colNorm = normalizeCurrencyToken(rawCol)
+            if (colNorm.isNotEmpty() && colNorm != "CNY") {
+                return true
+            }
+        }
+
+        // 3. Amount cell explicitly carries a foreign currency code/symbol (including conflicts when currencyCol says CNY)
+        if (NON_CNY_CODE_OR_SYMBOL_REGEX.containsMatchIn(amountRaw)) {
+            return true
+        }
+
+        // 4. Inspect ALL structured currency declarations inside status/paymentMethod/remark.
+        //    Explicit non-CNY 交易币种/结算币种/计价币种/币种 ALWAYS rejects even if remark also mentions "折合人民币".
+        val structuredFields = "$statusText $paymentMethodRaw $rawRemark"
+        for (match in EXPLICIT_STRUCTURED_CURRENCY_LABEL_REGEX.findAll(structuredFields)) {
+            val declared = normalizeCurrencyToken(match.groupValues[1])
+            if (declared.isNotEmpty() && declared != "CNY") {
+                return true
+            }
+        }
+        val explicitCnyAmountCell = amountHeaderCurrency == "CNY" ||
+            amountRaw.contains('¥') || amountRaw.contains('￥') ||
+            amountRaw.contains("CNY", ignoreCase = true) || amountRaw.contains("RMB", ignoreCase = true)
+        val allowInformationalForeignInRemark = explicitCnyAmountCell && CNY_SETTLED_HINT_REGEX.containsMatchIn(rawRemark)
+        if (!allowInformationalForeignInRemark &&
+            NON_CNY_CODE_OR_SYMBOL_REGEX.containsMatchIn(paymentMethodRaw) &&
+            !paymentMethodRaw.contains("人民币") &&
+            !paymentMethodRaw.contains("CNY", ignoreCase = true)
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun detectHeader(rows: List<List<String>>): Triple<Int, OfficialBillPlatform, Map<String, Int>>? {
@@ -1170,7 +1284,7 @@ object OfficialBillImporter {
                 }
             }
             val hasTime = "交易时间" in map || "交易创建时间" in map
-            val hasAmount = "金额(元)" in map || "金额（元）" in map || "金额" in map
+            val hasAmount = map.keys.any { isAmountHeaderName(it) }
             if (!hasTime || !hasAmount) continue
 
             val isAlipay = "交易订单号" in map || "商家订单号" in map || "交易分类" in map ||

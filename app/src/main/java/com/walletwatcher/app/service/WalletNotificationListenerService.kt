@@ -61,6 +61,7 @@ class WalletNotificationListenerService : NotificationListenerService() {
         super.onListenerConnected()
         coordinator.onListenerConnected()
         app.isListenerConnected = true
+        app.personalDiag.onServiceLifecycle("NOTIFICATION_LISTENER", "CONNECTED")
         app.engine.store.addLog("SERVICE", "通知监听服务已连接，开始后台守护")
         startGuardForegroundNotification()
         app.notifyServiceStateChanged()
@@ -70,6 +71,7 @@ class WalletNotificationListenerService : NotificationListenerService() {
         super.onListenerDisconnected()
         coordinator.onListenerDisconnected()
         app.isListenerConnected = false
+        app.personalDiag.onServiceLifecycle("NOTIFICATION_LISTENER", "DISCONNECTED")
         app.engine.store.addLog("SERVICE", "通知监听服务已断开（若在荣耀手机上频繁出现，请检查电池与启动管理白名单）")
         app.notifyServiceStateChanged()
     }
@@ -124,6 +126,44 @@ class WalletNotificationListenerService : NotificationListenerService() {
 
         app.lastObservedEventAtMs = System.currentTimeMillis()
         com.walletwatcher.app.ui.PermissionRouter.recordRealNotificationObserved(this, pkg)
+        val eventTimestampMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+        if (app.personalDiag.isSamplingActive()) {
+            val defaultSmsPkg = runCatching { Telephony.Sms.getDefaultSmsPackage(this) }.getOrNull()
+            val notifChannelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                notification.channelId.orEmpty()
+            } else {
+                ""
+            }
+            val notifCategory = notification.category.orEmpty()
+            val templateName = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+            val isMessagingStyle = templateName.contains("MessagingStyle", ignoreCase = true)
+            val isGroupConv = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
+            } else {
+                false
+            }
+            val keyHash = MessageDigest.getInstance("SHA-256")
+                .digest(sbn.key.toByteArray(Charsets.UTF_8))
+                .take(4).joinToString("") { "%02x".format(it) }
+            app.personalDiag.onNotificationCandidate(
+                pkg = pkg,
+                appName = appName,
+                sourceType = sourceType,
+                isDefaultSmsApp = defaultSmsPkg != null && pkg == defaultSmsPkg,
+                isKnownFinancePackage = pkg in KNOWN_APPS,
+                channelId = notifChannelId,
+                category = notifCategory,
+                isMessagingStyle = isMessagingStyle,
+                isGroupConversation = isGroupConv,
+                isGroupSummary = isGroupSummary,
+                notifKeyHash = keyHash,
+                title = title,
+                content = content,
+                textLines = textLines,
+                timestampMs = eventTimestampMs,
+                decision = "SUBMITTED_TO_COORDINATOR"
+            )
+        }
         coordinator.submitPosted(
             NotificationDeliveryCoordinator.PostedNotificationEvent(
                 profileKey = profileKey,
@@ -132,7 +172,7 @@ class WalletNotificationListenerService : NotificationListenerService() {
                 notifKey = sbn.key,
                 title = title,
                 content = content,
-                timestampMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                timestampMs = eventTimestampMs,
                 sourceType = sourceType,
                 isGroupSummary = isGroupSummary,
                 textLines = textLines,

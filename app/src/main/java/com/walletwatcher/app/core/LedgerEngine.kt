@@ -41,7 +41,8 @@ class LedgerEngine(
         () -> Boolean,
         ((() -> Unit) -> Unit)?
     ) -> GatekeeperResult = DeepSeekGatekeeperClient::evaluateForQueue,
-    private val diagnosticLogs: DiagnosticLogBuffer? = null
+    private val diagnosticLogs: DiagnosticLogBuffer? = null,
+    private val personalDiag: PersonalDiagnosticSink = NoOpPersonalDiagnosticSink
 ) {
     private sealed class DeferredEvent {
         data class Notif(val raw: RawNotification) : DeferredEvent()
@@ -329,6 +330,9 @@ class LedgerEngine(
             }
         }
         notifyChanged()
+        if (personalDiag.isSamplingActive()) {
+            personalDiag.onServiceLifecycle("LEDGER", "RESTORE_BARRIER_DONE")
+        }
         failure?.let { throw it }
         @Suppress("UNCHECKED_CAST")
         return result as T
@@ -1184,11 +1188,29 @@ class LedgerEngine(
         val combined = "${notif.title} ${notif.content}".trim()
         val extraction = AmountCandidateExtractor.extract(combined)
         if (!isFinanceRelated(combined, notif.appPackage, extraction)) {
+            if (personalDiag.isSamplingActive()) {
+                personalDiag.onNotificationEngineDecision(
+                    pkg = notif.appPackage,
+                    sourceType = notif.sourceType,
+                    timestampMs = notif.timestampMs,
+                    decision = "REJECTED",
+                    detail = "REJECT_NOT_FINANCE"
+                )
+            }
             return IngestAck.FILTERED
         }
 
         val clue = extractClue(notif, extraction)
         if (clue.amountMinor == null && !clue.isZeroAuth) {
+            if (personalDiag.isSamplingActive()) {
+                personalDiag.onNotificationEngineDecision(
+                    pkg = notif.appPackage,
+                    sourceType = notif.sourceType,
+                    timestampMs = notif.timestampMs,
+                    decision = "REJECTED",
+                    detail = "REJECT_NO_AMOUNT"
+                )
+            }
             return IngestAck.FILTERED
         }
         // Consumer e-commerce / food-delivery / ride-hailing apps are NOT cash income accounts:
@@ -1197,6 +1219,15 @@ class LedgerEngine(
             clue.roughDirection == "IN" &&
             (notif.appPackage in NON_FINANCIAL_CONSUMER_PACKAGES || isConsumerPlatformPromoRedPacketSms(notif, clue.decisionText))
         ) {
+            if (personalDiag.isSamplingActive()) {
+                personalDiag.onNotificationEngineDecision(
+                    pkg = notif.appPackage,
+                    sourceType = notif.sourceType,
+                    timestampMs = notif.timestampMs,
+                    decision = "REJECTED",
+                    detail = "REJECT_CONSUMER_PROMO_IN"
+                )
+            }
             return IngestAck.FILTERED
         }
         // Fail-closed guard for non-accessibility notifications:
@@ -1211,6 +1242,15 @@ class LedgerEngine(
                 clue.candidates.firstOrNull { it.candidateId == cid }?.role
             }
             if (primaryRole == null || primaryRole == AmountRole.UNKNOWN) {
+                if (personalDiag.isSamplingActive()) {
+                    personalDiag.onNotificationEngineDecision(
+                        pkg = notif.appPackage,
+                        sourceType = notif.sourceType,
+                        timestampMs = notif.timestampMs,
+                        decision = "REJECTED",
+                        detail = "REJECT_UNKNOWN_DIR_AND_ROLE"
+                    )
+                }
                 return IngestAck.FILTERED
             }
         }
@@ -1302,6 +1342,15 @@ class LedgerEngine(
             }
             notifyChanged()
         }
+        if (personalDiag.isSamplingActive()) {
+            personalDiag.onNotificationEngineDecision(
+                pkg = notif.appPackage,
+                sourceType = notif.sourceType,
+                timestampMs = notif.timestampMs,
+                decision = "ACK_${ack.name}",
+                detail = "DIR_${clue.roughDirection}"
+            )
+        }
         return ack
     }
 
@@ -1344,6 +1393,14 @@ class LedgerEngine(
     }
 
     fun clearAllData() {
+        clearAllDataWithDiagResult()
+    }
+
+    /**
+     * Single owner for clearing both ledger tables and personal diagnostic storage (when enabled),
+     * returning true iff personal diagnostic disk purge succeeded (always true on NoOp builds).
+     */
+    fun clearAllDataWithDiagResult(): Boolean {
         ledgerEpoch.incrementAndGet()
         abortAllQueueGatekeeperCalls()
         val updatedGateState: RestoreGateState
@@ -1367,6 +1424,11 @@ class LedgerEngine(
             notifyChanged()
         }
         publishRestoreGateState(updatedGateState)
+        return if (personalDiag.isPersonalBuild) {
+            runCatching { personalDiag.onLedgerCleared(nowProvider()) }.getOrDefault(false)
+        } else {
+            true
+        }
     }
 
     /**
@@ -2289,7 +2351,8 @@ class LedgerEngine(
             skippedNonCompletedCount = doc.skippedNonCompletedCount,
             internalTransferCount = internalCount,
             needsReviewCount = needsReview,
-            skippedMalformedCount = doc.skippedMalformedCount
+            skippedMalformedCount = doc.skippedMalformedCount,
+            skippedUnsupportedCurrencyCount = doc.skippedUnsupportedCurrencyCount
         )
         store.addLog(
             "BILL_IMPORT",

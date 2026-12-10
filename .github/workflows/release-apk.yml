@@ -175,7 +175,9 @@ jobs:
           PY
 
       - name: Run Unit & SQLite Tests Before Release
-        run: gradle testDebugUnitTest --stacktrace
+        run: |
+          gradle testDebugUnitTest --stacktrace
+          gradle testPersonalDebugUnitTest --stacktrace
 
       - name: Decode Release Keystore
         env:
@@ -227,11 +229,26 @@ jobs:
 
           apk_path = "app/build/outputs/apk/release/app-release.apk"
           key_pattern = re.compile(rb"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}")
+          forbidden_personal_markers = [
+              b"PersonalRawDiagnosticStore",
+              b"PersonalRawCapturePolicy",
+              b"PersonalRawDiagnosticController",
+              b"wallet_watcher_personal_diag_v1",
+              b"ww-personal-diag-v1",
+              b"personal_diag",
+              b"records.enc",
+              b"wallet_watcher_personal_diag_",
+              b"DebugE2eSeedInstrumentation",
+          ]
           with zipfile.ZipFile(apk_path) as apk:
               dex_blobs = [apk.read(n) for n in apk.namelist() if n.endswith(".dex")]
+              manifest_blob = apk.read("AndroidManifest.xml")
               assert dex_blobs, "No DEX files found in Release APK"
               assert not any(key_pattern.search(blob) for blob in dex_blobs), "Unexpected API key pattern found in Release DEX"
-          print(f"Verified built APK: pkg=com.walletwatcher.app versionCode={expected_code} versionName={expected_name}, DEX zero-key passed.")
+              for marker in forbidden_personal_markers:
+                  assert not any(marker in blob for blob in dex_blobs), f"Forbidden debug/personal marker {marker!r} found in Release DEX"
+                  assert marker not in manifest_blob, f"Forbidden debug/personal marker {marker!r} found in Release Manifest"
+          print(f"Verified built APK: pkg=com.walletwatcher.app versionCode={expected_code} versionName={expected_name}, DEX/Manifest zero-key and zero-personal/debug passed.")
           PY
           mkdir -p release-dist
           cp "${APK}" release-dist/wallet-watcher-release.apk

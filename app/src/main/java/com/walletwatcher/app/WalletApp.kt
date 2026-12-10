@@ -32,6 +32,10 @@ class WalletApp : Application() {
 
     val diagnosticLogs: DiagnosticLogBuffer = DiagnosticLogBuffer(capacity = 200)
 
+    val personalDiag: com.walletwatcher.app.core.PersonalDiagnosticSink by lazy {
+        com.walletwatcher.app.diag.PersonalDiagFactory.create(this)
+    }
+
     private val defaultCloudAiStore: com.walletwatcher.app.core.SecureCloudAiStore by lazy {
         com.walletwatcher.app.core.SecureCloudAiStore.createAndroid(this)
     }
@@ -90,6 +94,7 @@ class WalletApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        personalDiag.onAppCreated(this)
         val db = LedgerDatabase(this)
         engine = LedgerEngine(
             store = db,
@@ -100,7 +105,8 @@ class WalletApp : Application() {
             creditRepaymentPolicyProvider = { cloudAiStore.loadCreditRepaymentPolicy() },
             cloudAiStore = cloudAiStore,
             autoMergeHighConfidenceProvider = { cloudAiStore.loadAutoMergeHighConfidence() },
-            diagnosticLogs = diagnosticLogs
+            diagnosticLogs = diagnosticLogs,
+            personalDiag = personalDiag
         )
         cloudAiStore.addInvalidationListener {
             engine.abortAllQueueGatekeeperCalls()
